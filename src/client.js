@@ -97,7 +97,7 @@ const HELP = {
   failed: "Failed: the curator could not write it to the board. It tries again with the next batch.",
   pause: "Pause stops dispatch and the hourly tick. Workers keep the tasks they hold.",
   resume: "Resume starts dispatch (every 2 minutes) and the hourly tick again.",
-  pairs: "How many worker/reviewer pairs the loop uses: it gives new tasks to Workers 1 to N. Lowering it takes no task away.",
+  pairs: "How many worker/reviewer pairs work at once, lower numbers first. A worker that only waits on you holds no slot: a spare worker takes it. Lowering it takes no task away.",
   floor: "The lowest priority the loop takes. Ready tasks below it wait. Changing it takes no task away.",
   runs: "Dispatch gives free workers the next ready task every 2 minutes. The tick nudges idle workers once an hour.",
   classify: "Every 10 minutes, also while paused, the app wakes the curator to recommend Backlog tasks that have no recommendation. It also withdraws undecided cards whose task closed meanwhile.",
@@ -869,7 +869,7 @@ function renderStatus() {
   }
   h += '<div class="row"><span class="label"' + tip("pairs") + ">Worker/reviewer pairs " + q("pairs") + "</span>" +
     helpBox(["pairs"], "pairs") +
-    [1, 2, 3, 4, 5, 6].map((n) => '<button class="chip' + (n === s.workers ? " on" : "") + '" data-workers="' + n + '"' + tip("pairs") + ">" + n + "</button>").join("") +
+    [1, 2, 3, 4, 5, 6, 7, 8].map((n) => '<button class="chip' + (n === s.workers ? " on" : "") + '" data-workers="' + n + '"' + tip("pairs") + ">" + n + "</button>").join("") +
     '<div class="small">The loop dispatches to Workers 1 to ' + s.workers + ". Lowering it takes no task away." + usageLine(s.usage) + "</div></div>";
   h += '<div class="row"><span class="label"' + tip("floor") + ">Priorities " + q("floor") + "</span>" +
     helpBox(["floor"], "floor") +

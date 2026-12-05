@@ -267,7 +267,7 @@ describe("dispatch", () => {
 
   test("a worker missing from the agent list gets nothing", async () => {
     const a = task({ title: "[go | ready] A" });
-    const { office, messages } = stubOffice([a], [agent("Isomux Worker 7"), agent("Some Worker 1")]);
+    const { office, messages } = stubOffice([a], [agent("Isomux Worker 9"), agent("Some Worker 1")]);
     expect((await dispatch(office, 2)).assigned).toEqual([]);
     expect(messages).toEqual([]);
   });

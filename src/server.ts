@@ -195,7 +195,7 @@ Stall alarm (Nil, 2026-12-05): after each dispatch the app checks two conditions
 POST /api/returns/:taskId/release  the task no longer goes back to its packet's author or the worker of its last part
                                   (board.returnTo, board.betweenParts): any free worker takes it, and that worker is free for
                                   other tasks. {"released": true | false} (false: no record).
-POST /api/settings                {"workers": 1-6, "minPriority": "P0"-"P3" | null, "batchAsks": true | false}, any of them (the first two also on the status page).
+POST /api/settings                {"workers": 1-8, "minPriority": "P0"-"P3" | null, "batchAsks": true | false}, any of them (the first two also on the status page).
                                   batchAsks (Nil, 2026-11-01; default true): the Scout and Curator wakes are held and go out
                                   together every 10 minutes (Nil, 2026-11-15), so new asks reach Nil's Inbox in groups; false
                                   sends what waits at once.

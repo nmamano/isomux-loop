@@ -4,7 +4,7 @@ import { ValidationError } from "../src/store";
 import { tempDir } from "./tmp";
 
 describe("worker count setting", () => {
-  test("defaults to 2, accepts 1 to 6, keeps the pause state, and survives a reload", () => {
+  test("defaults to 2, accepts 1 to 8, keeps the pause state, and survives a reload", () => {
     const dir = tempDir();
     const p = new PauseFlag(dir);
     expect(p.workers).toBe(2);
@@ -12,7 +12,7 @@ describe("worker count setting", () => {
     p.update({ workers: 4 });
     const again = new PauseFlag(dir);
     expect([again.workers, again.paused, again.since]).toEqual([4, true, 7]);
-    for (const bad of [0, 7, 2.5, "x", null]) expect(() => again.update({ workers: bad })).toThrow(ValidationError);
+    for (const bad of [0, 9, 2.5, "x", null]) expect(() => again.update({ workers: bad })).toThrow(ValidationError);
     expect(new PauseFlag(dir).workers).toBe(4);
   });
 });
