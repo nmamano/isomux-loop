@@ -136,21 +136,35 @@ export function holdings(agents: Agent[], tasks: Task[]): Holding[] {
   return workers(agents).flatMap((w) => heldBy(tasks, w).map((task) => ({ worker: w, task })));
 }
 
-// Only Workers 1..n take new tasks, and only those with no task in progress
-// and no open ask for Nil (Nil, 2026-11-08, board task 1158cd7e: a worker
-// that waits on him for one task must not take another of his tasks).
-// waits: worker id -> its oldest open ask for Nil.
-export function freeWorkers(agents: Agent[], tasks: Task[], n: number, waits: Map<string, string> = new Map()): Agent[] {
-  return workers(agents, n).filter((w) => !busyWith(tasks, w) && !waits.has(w.id));
+// n is how many workers work at once. A worker that only waits on Nil (an
+// open ask for him, or tasks in state nil only) holds no slot (Isomux PM,
+// 2026-12-05: three parked workers held every slot while four tasks were
+// ready), so a spare worker above n takes its slot, up to the workers that
+// exist. A free worker has no task in progress and no open ask for Nil (Nil,
+// 2026-11-08, board task 1158cd7e: a worker that waits on him for one task
+// must not take another of his tasks); lower numbers first.
+// waits: worker id -> its oldest open ask for Nil. engaged: workers that
+// work and hold no task on the board (between the parts of a task, or given
+// a task in this dispatch).
+export function freeWorkers(agents: Agent[], tasks: Task[], n: number, waits: Map<string, string> = new Map(), engaged: Set<string> = new Set()): Agent[] {
+  const all = workers(agents);
+  const working = all.filter((w) => engaged.has(w.id) || works(tasks, w)).length;
+  return all.filter((w) => !engaged.has(w.id) && !busyWith(tasks, w) && !waits.has(w.id)).slice(0, Math.max(0, n - working));
 }
 
-// Each of Workers 1..n with an open ask for Nil, by id, with that ask's id.
+// A worker that holds a slot: a task in progress in a state other than nil,
+// or a task held outside the loop's claim.
+function works(tasks: Task[], worker: Agent): boolean {
+  return heldBy(tasks, worker).some((t) => parseTag(t.title)?.state !== "nil") || heldOutside(tasks, worker).length > 0;
+}
+
+// Each worker with an open ask for Nil, by id, with that ask's id.
 // An unreadable ask log leaves the worker out and names it in errors: the
 // worker then counts as free, as before this rule.
-export async function nilAsks(office: Pick<Office, "openAsks">, agents: Agent[], n: number, errors: string[] = []): Promise<Map<string, string>> {
+export async function nilAsks(office: Pick<Office, "openAsks">, agents: Agent[], errors: string[] = []): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!office.openAsks) return out;
-  for (const w of workers(agents, n)) {
+  for (const w of workers(agents)) {
     try {
       const ask = (await office.openAsks(w.id)).find((a) => a.members.includes(DECIDER));
       if (ask) out.set(w.id, ask.id);
@@ -315,11 +329,12 @@ export async function dispatch(
     else if (await clear(w)) await claim(w, task);
   }
   // A worker between the parts of a task takes no other task.
-  for (const id of partHolders(tasks, agents, returnTo).keys()) busy.add(id);
+  const engaged = new Set([...partHolders(tasks, agents, returnTo).keys(), ...out.assigned.map((a) => agents.find((x) => x.name === a.worker)!.id)]);
+  for (const id of engaged) busy.add(id);
   // The rest go in queue order; a task whose author lives waits for it.
   const rest = queue.filter((t) => !author.get(t.id));
-  const waits = rest.length ? await nilAsks(office, agents, n, out.errors) : new Map<string, string>();
-  for (const worker of freeWorkers(agents, tasks, n, waits)) {
+  const waits = rest.length ? await nilAsks(office, agents, out.errors) : new Map<string, string>();
+  for (const worker of freeWorkers(agents, tasks, n, waits, engaged)) {
     if (busy.has(worker.id)) continue;
     if (rest.length === 0) break;
     if (!(await clear(worker))) continue;
@@ -453,9 +468,9 @@ export function status(
     returnTo: Object.fromEntries(back),
     belowFloor: readyQueue(tasks).length - ready.length,
     holding: holdings(agents, tasks).map((h) => ({ worker: h.worker.name, task: h.task })),
-    freeWorkers: freeWorkers(agents, tasks, n, waits).filter((w) => !parts.has(w.id)).map((w) => w.name),
+    freeWorkers: freeWorkers(agents, tasks, n, waits, new Set(parts.keys())).map((w) => w.name),
     betweenParts: workers(agents).flatMap((w) => (parts.has(w.id) ? [{ worker: w.name, task: parts.get(w.id)! }] : [])),
-    waitsOnNil: workers(agents, n).flatMap((w) => (waits.has(w.id) && !busyWith(tasks, w) ? [{ worker: w.name, ask: waits.get(w.id)! }] : [])),
+    waitsOnNil: workers(agents).flatMap((w) => (waits.has(w.id) && !busyWith(tasks, w) ? [{ worker: w.name, ask: waits.get(w.id)! }] : [])),
     heldOutside: workers(agents).flatMap((w) => heldOutside(tasks, w).map((t) => ({ worker: w.name, task: t.id }))),
     merging: withState(tasks, "merging"),
     areaWaits: areaWaits(tasks).map(({ task, blocker }) => ({ id: task.id, blocker, areas: areasOf(task) })),

@@ -187,11 +187,16 @@ POST /api/pause | /api/resume     pause stops dispatch and the tick; the first t
                                   waits for the Sign-off Scout (one message) and for the Curator (the new-task wake, which
                                   holds them unless a new task is P0) goes out every 10 minutes, not at the tick
                                   (lastAskBatch: at, scout, reported, changed).
+POST /api/returns/:taskId/release  the task no longer goes back to its packet's author or the worker of its last part
+                                  (board.returnTo, board.betweenParts): any free worker takes it, and that worker is free for
+                                  other tasks. {"released": true | false} (false: no record).
 POST /api/settings                {"workers": 1-6, "minPriority": "P0"-"P3" | null, "batchAsks": true | false}, any of them (the first two also on the status page).
                                   batchAsks (Nil, 2026-11-01; default true): the Scout and Curator wakes are held and go out
                                   together every 10 minutes (Nil, 2026-11-15), so new asks reach Nil's Inbox in groups; false
                                   sends what waits at once.
-                                  workers: the loop dispatches to Workers 1..N. Lowering N takes no task away; a worker above N
+                                  workers: N workers work at once, lower numbers first. A worker that only waits on Nil
+                                  (board.waitsOnNil, or tasks in state nil only) holds no slot: a spare worker above N takes it,
+                                  up to the workers that exist. Lowering N takes no task away; a worker above N
                                   keeps its tick while it holds a loop task. minPriority: dispatch takes only ready tasks at that
                                   priority or higher ("P1": P0 and P1); null (the default) takes every priority. GET /api/status
                                   gives both; board.belowFloor and board.states.ready.belowFloor count the ready tasks the floor holds back.
@@ -608,7 +613,7 @@ async function loopStatus(): Promise<Record<string, unknown>> {
       // The dispatch view sees what dispatch sees: the board's default listing.
       const live = all.filter((t) => (t.status === "open" || t.status === "in_progress") && t.priority !== "P4");
       const askErrors: string[] = [];
-      const waits = await nilAsks(office, agents, pause.workers, askErrors);
+      const waits = await nilAsks(office, agents, askErrors);
       const states = stateViews(all, cards(), (t) => closed.get(t), signoffIds(), signoff.unpushedIds(), new Set(agents.map((a) => a.id)));
       states.ready.belowFloor = belowFloor(states.ready, pause.minPriority);
       statusCache = {
@@ -757,6 +762,14 @@ async function route(req: Request): Promise<Response> {
   if (m === "POST" && path === "/api/resume") {
     pause.set(false);
     return json({ paused: false });
+  }
+  const rel = path.match(/^\/api\/returns\/([^/]+)\/release$/);
+  if (m === "POST" && rel) {
+    const taskId = decodeURIComponent(rel[1]);
+    const released = Boolean(returns.get(taskId));
+    returns.drop([taskId]);
+    statusCache = null;
+    return json({ released });
   }
   if (m === "POST" && path === "/api/settings") {
     const b = await body(req);

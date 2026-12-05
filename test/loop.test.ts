@@ -171,12 +171,12 @@ describe("dispatch", () => {
     expect(ageLine(NOW - day - 1, null, NOW)).toBe("Filed 1 day ago (2026-10-19); no description edit on record.");
   });
 
-  test("a worker that holds a task, and a worker outside the loop's names, get nothing", async () => {
+  test("a worker that holds a task, and a free worker when the working ones fill n, get nothing", async () => {
     const a = task({ title: "[go | ready] A", priority: "P1" });
     const held = task({ title: "[go | ready] held", status: "in_progress", assignee: "Isomux Worker 2" });
     const agents = [agent("Isomux Worker 2"), agent("Isomux Worker 3")];
     const { office, messages } = stubOffice([a, held], agents);
-    expect((await dispatch(office, 2)).assigned).toEqual([]);
+    expect((await dispatch(office, 1)).assigned).toEqual([]);
     expect(messages).toEqual([]);
   });
 
@@ -288,9 +288,9 @@ describe("dispatch", () => {
     expect(res.assigned.map((x) => [x.worker, x.taskId])).toEqual([["Isomux Worker 2", a.id], ["Isomux Worker 3", b.id]]);
     expect(calls.some((c) => c.includes(w[0].id))).toBe(false);
     // Once Nil answers, the worker is free again.
-    expect(freeWorkers(w, [], 3, await nilAsks(office, w, 3)).map((x) => x.name)).toEqual(["Isomux Worker 2", "Isomux Worker 3"]);
+    expect(freeWorkers(w, [], 3, await nilAsks(office, w)).map((x) => x.name)).toEqual(["Isomux Worker 2", "Isomux Worker 3"]);
     asks[w[0].id] = [];
-    expect(freeWorkers(w, [], 3, await nilAsks(office, w, 3)).map((x) => x.name)).toEqual(w.map((x) => x.name));
+    expect(freeWorkers(w, [], 3, await nilAsks(office, w)).map((x) => x.name)).toEqual(w.map((x) => x.name));
   });
 
   // Board task 1612d805 (2026-11-10): the pitch video was tagged with Worker 1
@@ -314,7 +314,7 @@ describe("dispatch", () => {
   test("an unreadable ask log is reported, and the worker counts as free", async () => {
     const w1 = agent("Isomux Worker 1");
     const errors: string[] = [];
-    const waits = await nilAsks({ openAsks: async () => { throw new Error("GET answered 500"); } }, [w1], 2, errors);
+    const waits = await nilAsks({ openAsks: async () => { throw new Error("GET answered 500"); } }, [w1], errors);
     expect([waits.size, errors.length]).toEqual([0, 1]);
     expect(errors[0]).toContain("Isomux Worker 1");
   });
@@ -329,13 +329,13 @@ describe("back to the packet's author", () => {
   const w = (n: number) => agent(`Isomux Worker ${n}`);
   const by = (map: Record<string, Author>) => (id: string) => map[id];
 
-  test("a free author gets its task back, before a new task and also above n; the others take the rest in order", async () => {
+  test("a free author gets its task back, before a new task and also above n, and holds a slot; the others take the rest in order", async () => {
     const fresh = task({ title: "[go | ready] fresh", priority: "P0" });
     const own3 = task({ title: "[go | ready] own3", priority: "P3" });
     const own1 = task({ title: "[design | ready] own1", priority: "P3" });
     const next = task({ title: "[go | ready] next", priority: "P1" });
     const { office, messages } = stubOffice([fresh, own3, own1, next], [w(1), w(2), w(3)]);
-    const res = await dispatch(office, 2, NOW, null, by({ [own3.id]: { name: "Isomux Worker 3", agentId: "id-Isomux Worker 3" }, [own1.id]: { name: "Isomux Worker 1" } }));
+    const res = await dispatch(office, 3, NOW, null, by({ [own3.id]: { name: "Isomux Worker 3", agentId: "id-Isomux Worker 3" }, [own1.id]: { name: "Isomux Worker 1" } }));
     expect(res.assigned.map((x) => [x.worker, x.taskId])).toEqual([
       ["Isomux Worker 3", own3.id],
       ["Isomux Worker 1", own1.id],
@@ -343,6 +343,10 @@ describe("back to the packet's author", () => {
     ]);
     expect(messages.map((m) => [m.to, m.text.split("\n")[0]])).toContainEqual(["id-Isomux Worker 3", `/isomux-loop-worker ${own3.id}`]);
     expect(next.assignee).toBeUndefined();
+    // n = 2: the two returning authors fill it.
+    const two = stubOffice([{ ...fresh, assignee: undefined, status: "open" }, { ...own3, assignee: undefined, status: "open" }, { ...own1, assignee: undefined, status: "open" }], [w(1), w(2), w(3)]);
+    const res2 = await dispatch(two.office, 2, NOW, null, by({ [own3.id]: { name: "Isomux Worker 3", agentId: "id-Isomux Worker 3" }, [own1.id]: { name: "Isomux Worker 1" } }));
+    expect(res2.assigned.map((x) => x.worker)).toEqual(["Isomux Worker 3", "Isomux Worker 1"]);
   });
 
   // Board task d0c8c4a7 (2026-11-16): after a part merge of 78733adf the
@@ -414,6 +418,31 @@ describe("worker count", () => {
     const { office } = stubOffice([a, b], [agent("Isomux Worker 1"), agent("Isomux Worker 2")]);
     expect((await dispatch(office, 1)).assigned.map((x) => x.worker)).toEqual(["Isomux Worker 1"]);
     expect(b.assignee).toBeUndefined();
+  });
+
+  // Isomux PM, 2026-12-05: three workers parked on Nil held every slot while
+  // four tasks were ready.
+  test("a worker that only waits on Nil holds no slot: a spare worker above n takes the task", async () => {
+    const w = [1, 2, 3, 4].map((k) => agent(`Isomux Worker ${k}`));
+    const parked = task({ title: "[go | nil] waits for his token", status: "in_progress", assignee: "Isomux Worker 1" });
+    const a = task({ title: "[go | ready] A", priority: "P1" });
+    const b = task({ title: "[go | ready] B", priority: "P2" });
+    const c = task({ title: "[go | ready] C", priority: "P3" });
+    const { office } = stubOffice([parked, a, b, c], w);
+    office.openAsks = async (id) => (id === w[1].id ? [{ id: "ask2", members: ["Nil"] }] : []);
+    // n = 2: Worker 1 (state nil) and Worker 2 (an ask) hold no slot.
+    const res = await dispatch(office, 2, NOW);
+    expect(res.assigned.map((x) => [x.worker, x.taskId])).toEqual([["Isomux Worker 3", a.id], ["Isomux Worker 4", b.id]]);
+    expect(c.assignee).toBeUndefined();
+  });
+
+  test("a working worker holds its slot, also above n, also between the parts of a task", () => {
+    const w = [1, 2, 3, 4].map((k) => agent(`Isomux Worker ${k}`));
+    const working = task({ title: "[go | ready] working", status: "in_progress", assignee: "Isomux Worker 3" });
+    const nilToo = task({ title: "[go | nil] also waits", status: "in_progress", assignee: "Isomux Worker 3" });
+    expect(freeWorkers(w, [working, nilToo], 2).map((x) => x.name)).toEqual(["Isomux Worker 1"]);
+    expect(freeWorkers(w, [working], 2, new Map(), new Set([w[0].id]))).toEqual([]);
+    expect(freeWorkers(w, [], 2, new Map([[w[0].id, "ask"]])).map((x) => x.name)).toEqual(["Isomux Worker 2", "Isomux Worker 3"]);
   });
 
   test("after lowering n, a worker above it keeps its tick while it holds a loop task; batch work gets none", async () => {
