@@ -182,8 +182,8 @@ GET  /api/status                  pause state, last dispatch and tick, ready que
                                   board.states.triage and .decided are the open and the decided cards (the Triage and Decided tabs)
 POST /api/pause | /api/resume     pause stops dispatch and the tick; the first tick after a resume (within a minute) catches what stopped
                                   meanwhile. The tick is due an hour after the last one, also across app restarts (timers.json).
-                                  The tick also wakes Isomux Main, once per sha, when push.ok holds at a push point that is
-                                  not on origin/main (lastTick.result.push names it). With batchAsks (the default), what
+                                  The tick also wakes Isomux Main, at every tick, when push.ok holds at a push point that is
+                                  not on origin/main and no push of Main is in flight (lastTick.result.push names it). With batchAsks (the default), what
                                   waits for the Sign-off Scout (one message) and for the Curator (the new-task wake, which
                                   holds them unless a new task is P0) goes out every 10 minutes, not at the tick
                                   (lastAskBatch: at, scout, reported, changed).
@@ -237,6 +237,8 @@ POST /api/signoff/:taskId/merged  Isomux Main after EVERY merge, item or not: {"
                                   {"commit","signoff":"none"}: nothing to sign off (no copy or visible change, a quarantine
                                   commit, an ad-hoc branch with nothing for Nil). A re-report of the same commit with
                                   "signoff":"none" clears a merge you reported without it, and keeps its push order.
+                                  A new merge of a task whose item Nil approved sends the item back to waiting: he did
+                                  not approve that merge.
 POST /api/signoff/:taskId/scout   Isomux Sign-off Scout: {"verdict":"stamp|look|pushback","reason":"one line (max 300)",
                                   "suggestions":{"copy":{"<entry index>":"comment"},"images":{"<image index>":"comment"}}}
                                   (suggestions optional; a before/after pair has one field, so either image's index
@@ -248,16 +250,22 @@ GET  /api/signoff/history?limit=  Nil's sign-off decisions, newest first (max 30
                                   decision leaves it. GET /api/signoff items also carry "scout".
 POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by hand for an approved item. The item then holds
                                   the push point back (state "edits") as for one an approval filed.
-POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list.
+POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list. The
+                                  revert request names every unpushed merge of the task (unpushed[].parts); revert them all.
+POST /api/signoff/push-start      Isomux Main's push unit, after its CI and right before git push: {"commit"}. 400 when the
+                                  sha is not one Main may push now (Nil undid an approval, say): do not push. Else an undo
+                                  of an approval the push takes is refused until /pushed, /push-end or 10 minutes.
+POST /api/signoff/push-end        {"commit"}: the push started with push-start did not happen; undo works again.
 POST /api/signoff/pushed          Isomux Main after every push: {"commit"} (the sha it pushed). Every merge reported up to
-                                  that sha leaves the Push state; returns {"pushed":[taskIds]}. A merge whose change
+                                  that sha leaves the Push state, and the approved items it takes leave the list; returns {"pushed":[taskIds]}. A merge whose change
                                   origin/main has already (a fix cherry-picked and pushed alone) leaves the unpushed list by
                                   itself, with no report, when it needs nothing more from Nil ("signoff":"none", or approved
                                   with no Sign-off changes task) and is its task's only unpushed merge. For a site-only merge pushed
                                   alone (push.site): {"commit":"<sha pushed>","site":"<taskId>"}; only its item leaves, the
                                   merges before it stay, and its merge leaves at the push that passes it.
 GET  /api/signoff                 merged items, the merges not pushed yet (unpushed: taskId, commit, seq, sent = in the last
-                                  push go), the main sha, and push: the push point (Nil, 2026-10-20). Main is linear, so a
+                                  push go, parts = every unpushed merge of a task merged in parts), pushing (Main's push in
+                                  flight, or null), the main sha, and push: the push point (Nil, 2026-10-20). Main is linear, so a
                                   push is "everything up to sha X": push.sha is the newest reported sha with every item
                                   merged at or before it approved (or nothing to sign off); push.tasks are the merges it
                                   takes, push.commits the distinct commits Main reported up to it, push.unpushedCommits
@@ -278,7 +286,7 @@ Nil's buttons on the Sign-off tab: approve (optional {"note"}; with a note or co
 state "edits", until that task is closed unmerged, or merged and inside the push point, so the item goes out only with
 it; a new item for the task, a re-merge or an undo keeps that hold, so the next approval waits for it too);
 reject (a note, plus any comments; the app messages Main "/isomux-main revert ..." a minute later, and the item's
-"revertIn" counts down to it); undo (an approval until the push go, a rejection until Main gets the revert request;
+"revertIn" counts down to it); undo (an approval until the push go or Main's push, a rejection until Main gets the revert request;
 an unstarted Sign-off changes task the approval filed is closed as obsolete, a started one stays and "edits" says
 why); and "Push" on the Push tab
 (messages Main "/isomux-main push go ..."). Comments are saved as Nil types
@@ -293,10 +301,8 @@ let lastDispatch: Run<DispatchResult> | null = null;
 // The last tick is kept in the data dir: an interval timer starts over at
 // every restart, so with frequent restarts the hourly tick never fired.
 const timersFile = join(dataDir, "timers.json");
-const timers = readJson<{ lastTick: Run<TickResult> | null; pushWoken?: string | null; siteWoken?: string[] }>(timersFile, { lastTick: null });
+const timers = readJson<{ lastTick: Run<TickResult> | null; siteWoken?: string[] }>(timersFile, { lastTick: null });
 let lastTick: Run<TickResult> | null = timers.lastTick;
-// The last push point the tick woke Isomux Main for (pushToWake).
-let pushWoken: string | null = timers.pushWoken ?? null;
 // The site-only merges the tick woke Main for ("task:commit"; siteToWake).
 let siteWoken: string[] = timers.siteWoken ?? [];
 let busy = false;
@@ -334,14 +340,13 @@ async function runTick(): Promise<Run<TickResult> | null> {
   const run = await exclusive(async () => {
     sweepOrigin();
     const check = signoff.pushCheck(await closedOnBoard(true));
-    const push = pushToWake(check, pushWoken, onOrigin);
+    const push = pushToWake(check, Boolean(signoff.meta().pushing), onOrigin);
     return await tick(office, pause.workers, push, siteToWake(check.site, siteWoken));
   });
   if (run) {
     lastTick = run;
-    if (run.result?.push) pushWoken = run.result.push;
     if (run.result?.site?.length) siteWoken = [...siteWoken, ...run.result.site].slice(-200);
-    writeJson(timersFile, { lastTick, pushWoken, siteWoken });
+    writeJson(timersFile, { lastTick, siteWoken });
   }
   return run;
 }
@@ -844,13 +849,15 @@ async function route(req: Request): Promise<Response> {
     statusCache = null;
     return json(out);
   }
+  if (m === "POST" && path === "/api/signoff/push-start") return json(signoff.pushStart(await body(req), await closedOnBoard(true)));
+  if (m === "POST" && path === "/api/signoff/push-end") return json(signoff.pushEnd(await body(req)));
   if (m === "POST" && path === "/api/signoff/push") {
     const check = signoff.pushCheck(await closedOnBoard(true));
     if (!check.ok) return json({ error: check.reason }, 409);
     const text =
       `/isomux-main push go from Nil through the loop app: push main at ${check.sha} ` +
       `(the push point: ${check.tasks.length} merge${check.tasks.length === 1 ? "" : "s"}; later merges wait for their sign-off). ` +
-      `git push origin ${check.sha}:main, never main's tip. ` +
+      `Push ${check.sha} with your skill's push script (push step 2), never main's tip. ` +
       `Signed off: ${check.approved.length ? check.approved.join(", ") : "none (no copy or visible change waited)"}.`;
     if (!(await office.message(text, await mainAgentId()))) return json({ error: "the message to Isomux Main failed; nothing changed" }, 502);
     signoff.recordPushGo(check.sha!);

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sniff } from "../src/images";
 import { PacketStore, packetState } from "../src/packets";
-import { REVERT_HOLD_MS, REVERT_RETRY_MS } from "../src/config";
+import { PUSH_LOCK_MS, REVERT_HOLD_MS, REVERT_RETRY_MS } from "../src/config";
 import type { Office, PatchResult, Task } from "../src/office";
 import { guessAudience, sendDueReverts, siteOnly, SignoffStore, signoffState, undoDecision, withAudience } from "../src/signoff";
 import { ValidationError } from "../src/store";
@@ -648,15 +648,17 @@ describe("sign-off", () => {
     s.merged("t1", { commit: "aaaaaaa1" });
     s.approve("old");
     s.approve("t1");
+    const stored = JSON.parse(JSON.stringify(s.get("t1")));
     s.pushed({ commit: "aaaaaaa1" });
     s.merged("other", { commit: "bbbbbbb2", signoff: "none" });
     // The stored shape of the defect: a new waiting item, posted after the pushed merge it carries.
     const file = join(dir, "signoff.json");
     const raw = JSON.parse(readFileSync(file, "utf8"));
-    raw.items.t1 = { ...raw.items.t1, decision: null, postedAt: 99 };
+    raw.items.t1 = { ...stored, decision: null, postedAt: 99 };
     writeFileSync(file, JSON.stringify(raw));
     const back = new SignoffStore(dir);
-    expect([signoffState(back.get("t1")!), signoffState(back.get("old")!)]).toEqual(["unmerged", "approved"]);
+    // The push took "old" off the list with its approval.
+    expect([signoffState(back.get("t1")!), back.get("old")]).toEqual(["unmerged", undefined]);
     expect(back.pushCheck()).toMatchObject({ ok: true, sha: "bbbbbbb2" });
   });
 
@@ -969,5 +971,135 @@ describe("sign-off", () => {
     writeFileSync(file, JSON.stringify(raw));
     const again = new SignoffStore(dir).get("t1")!;
     expect([again.scout!.suggestions.images, again.comments!.images]).toEqual([{ "1": "too much padding" }, { "1": "b" }]);
+  });
+});
+
+// Board task 284b8482: the gaps the push gate model (formal/push-gate) found.
+describe("push gate", () => {
+  const item = { taskId: "t1", title: "Docs line", copy: [{ where: "docs/features.md", old: "a", new: "b" }] };
+
+  // Gap staleRead: Nil's undo while Main's pre-push CI runs.
+  test("an undo before Main's push starts stops it; once it starts, an undo of what it takes waits for its end", () => {
+    let t = 1;
+    const s = new SignoffStore(tempDir(), () => t);
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.approve("t1");
+    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "aaaaaaa1" });
+    // Main read push.sha and runs CI; Nil undoes: the push may not start.
+    s.undo("t1");
+    expect(() => s.pushStart({ commit: "aaaaaaa1" })).toThrow(ValidationError);
+    expect(s.meta().pushing).toBeNull();
+    s.approve("t1");
+    expect(s.pushStart({ commit: "aaaaaaa1" })).toMatchObject({ commit: "aaaaaaa1" });
+    expect(() => s.checkUndo("t1")).toThrow(ValidationError);
+    // git push failed: undo works again.
+    expect(s.pushEnd({ commit: "aaaaaaa1" })).toEqual({ ended: true });
+    expect(s.checkUndo("t1").taskId).toBe("t1");
+    s.pushStart({ commit: "aaaaaaa1" });
+    // An unreported push holds undo for PUSH_LOCK_MS only.
+    t += PUSH_LOCK_MS + 1;
+    expect(s.checkUndo("t1").taskId).toBe("t1");
+    expect(s.meta().pushing).toBeNull();
+  });
+
+  test("the push lock covers only what the push takes", () => {
+    const s = new SignoffStore(tempDir());
+    for (const id of ["t1", "t2"]) s.put({ ...item, taskId: id });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t2", { commit: "bbbbbbb2" });
+    s.approve("t1");
+    s.approve("t2");
+    s.pushStart({ commit: "aaaaaaa1" });
+    expect(() => s.checkUndo("t1")).toThrow(ValidationError);
+    expect(s.checkUndo("t2").taskId).toBe("t2");
+  });
+
+  test("a push takes its approved items off the list, so an approval of a merge on GitHub cannot be undone", () => {
+    const s = new SignoffStore(tempDir());
+    for (const id of ["t1", "t2"]) s.put({ ...item, taskId: id });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t2", { commit: "bbbbbbb2" });
+    s.approve("t1");
+    s.approve("t2");
+    s.pushStart({ commit: "aaaaaaa1" });
+    s.pushed({ commit: "aaaaaaa1" });
+    expect([s.get("t1"), signoffState(s.get("t2")!)]).toEqual([undefined, "approved"]);
+    expect(s.meta().pushing).toBeNull();
+    expect(s.history().map((h) => h.taskId)).toEqual(["t2", "t1"]);
+  });
+
+  test("push-start refuses a sha past the push point, inside a rejected span, or not reported", () => {
+    const s = new SignoffStore(tempDir());
+    for (const id of ["t1", "t2"]) s.put({ ...item, taskId: id });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t2", { commit: "bbbbbbb2" });
+    s.approve("t2");
+    expect(() => s.pushStart({ commit: "bbbbbbb2" })).toThrow(ValidationError);
+    expect(() => s.pushStart({ commit: "ccccccc3" })).toThrow(ValidationError);
+    s.recordReject("t1", "no");
+    s.reverted("t1", { commit: "ddddddd4" });
+    // t1's merge and its revert: b sits between them, d after.
+    expect(() => s.pushStart({ commit: "bbbbbbb2" })).toThrow(ValidationError);
+    expect(s.pushStart({ commit: "ddddddd4" })).toMatchObject({ commit: "ddddddd4" });
+  });
+
+  // Gap partDecided: a later part rides on the approval of an earlier one.
+  test("a new merge of an approved task sends its item back to waiting, holding the push from its first part", () => {
+    const s = new SignoffStore(tempDir());
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.approve("t1", "edit1aaa");
+    s.merged("t1", { commit: "bbbbbbb2" });
+    const i = s.get("t1")!;
+    expect([signoffState(i), i.merged!.commit, i.holds]).toEqual(["waiting", "bbbbbbb2", ["edit1aaa"]]);
+    expect(s.pushCheck()).toMatchObject({ ok: false, sha: null, blockers: [{ taskId: "t1", state: "waiting", seq: 1 }] });
+  });
+
+  // Gap revertLastPart: a rejection reverts every unpushed part.
+  test("the revert request names every unpushed merge of the task, also one reported after the rejection", () => {
+    const s = new SignoffStore(tempDir());
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("other", { commit: "ccccccc3", signoff: "none" });
+    s.merged("t1", { commit: "bbbbbbb2" });
+    s.recordReject("t1", "no");
+    expect(s.revertText(s.get("t1")!)).toContain("(aaaaaaa1 bbbbbbb2)");
+    s.merged("t1", { commit: "ddddddd4" });
+    expect(s.revertText(s.get("t1")!)).toContain("(aaaaaaa1 bbbbbbb2 ddddddd4)");
+    expect(s.unpushedList().find((u) => u.taskId === "t1")!.parts).toEqual(["aaaaaaa1", "bbbbbbb2", "ddddddd4"]);
+    // One part only: the request names that merge, as before.
+    const one = new SignoffStore(tempDir());
+    one.put(item);
+    one.merged("t1", { commit: "aaaaaaa1" });
+    one.recordReject("t1", "no");
+    expect(one.revertText(one.get("t1")!)).toContain("(aaaaaaa1)");
+    expect(one.unpushedList()[0].parts).toBeUndefined();
+  });
+
+  test("a push that takes some parts of a task keeps the rest held from the first part it left", () => {
+    const s = new SignoffStore(tempDir());
+    s.put(item);
+    for (const c of ["aaaaaaa1", "bbbbbbb2", "ccccccc3", "ddddddd4"]) s.merged("t1", { commit: c });
+    s.approve("t1");
+    s.pushed({ commit: "bbbbbbb2" });
+    expect(s.unpushedList()[0].parts).toEqual(["ccccccc3", "ddddddd4"]);
+    s.undo("t1");
+    expect(s.pushCheck().blockers).toEqual([{ taskId: "t1", state: "waiting", seq: 3 }]);
+  });
+
+  test("an entry stored before parts names its first and last merge", () => {
+    const dir = tempDir();
+    const s = new SignoffStore(dir);
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t1", { commit: "bbbbbbb2" });
+    const file = join(dir, "signoff.json");
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    delete raw.unpushed.t1.parts;
+    writeFileSync(file, JSON.stringify(raw));
+    const back = new SignoffStore(dir);
+    back.recordReject("t1", "no");
+    expect(back.revertText(back.get("t1")!)).toContain("(aaaaaaa1 bbbbbbb2)");
   });
 });

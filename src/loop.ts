@@ -345,9 +345,11 @@ export type TickResult = { nudged: { worker: string; taskId: string }[]; main: n
 // The push point the tick wakes Isomux Main for (Isomux PM, 2026-11-01): Main
 // pushes signed-off push points on its own at the tick (Nil, 2026-10-31), so
 // the app wakes it when push.ok holds at a sha that is not on origin/main.
-// Once per sha: woken is the last sha the tick woke Main for.
-export function pushToWake(check: { ok: boolean; sha: string | null }, woken: string | null, onOrigin: (sha: string) => boolean): string | null {
-  if (!check.ok || !check.sha || check.sha === woken || onOrigin(check.sha)) return null;
+// At every tick, not once per sha (board task 284b8482: a wake Main let pass,
+// for a restart that waits, was not sent again), except while Main's push is
+// in flight (pushing).
+export function pushToWake(check: { ok: boolean; sha: string | null }, pushing: boolean, onOrigin: (sha: string) => boolean): string | null {
+  if (!check.ok || !check.sha || pushing || onOrigin(check.sha)) return null;
   return check.sha;
 }
 

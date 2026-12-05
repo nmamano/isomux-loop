@@ -5,7 +5,7 @@
 // REVERT_HOLD_MS first, so Nil can undo the rejection (Nil, 2026-10-24).
 
 import { join } from "node:path";
-import { REVERT_HOLD_MS, REVERT_RETRY_MS } from "./config";
+import { PUSH_LOCK_MS, REVERT_HOLD_MS, REVERT_RETRY_MS } from "./config";
 import { checkTaskId, ImageDir, type Image } from "./images";
 import { readJson, writeJson } from "./json-file";
 import type { Office, Task } from "./office";
@@ -103,16 +103,23 @@ type State = {
   // (Isomux PM, 2026-11-01: fail closed). first: the task's earliest merge
   // not pushed and not cleared, when it has more than one; one item covers
   // them all, so it holds the push back from there (Isomux PM, 2026-11-01).
+  // parts: with first, every unpushed merge of the task, oldest first: a
+  // rejection reverts them all (board task 284b8482).
   // site: the sha Main pushed alone for an approved site-only merge (its
   // cherry-pick onto origin/main); the merge stays here until a push passes it.
-  unpushed?: Record<string, { commit: string; at: number; seq: number; first?: number; none?: true; signed?: true; site?: string }>;
+  unpushed?: Record<string, Unpushed>;
   shas?: { commit: string; seq: number }[];
   seq?: number;
   // A rejected merge and its revert (Nil, 2026-10-20): a push point between
   // them would ship the merge without its revert.
   spans?: { from: number; to: number }[];
   history?: PastDecision[];
+  // Isomux Main's push in flight (pushStart): until it reports the push, or
+  // until, an approval it takes cannot be undone (board task 284b8482).
+  pushing?: { commit: string; seq: number; until: number };
 };
+type Part = { commit: string; seq: number };
+type Unpushed = { commit: string; at: number; seq: number; first?: number; parts?: Part[]; none?: true; signed?: true; site?: string };
 
 export type PushCheck = {
   ok: boolean;
@@ -243,10 +250,19 @@ export class SignoffStore {
       // An earlier merge of the task that is not pushed stays held with this
       // one, unless Main marked it "none" or its approved item left at a push go.
       const u = this.state.unpushed![taskId];
-      const first = u && !u.none && !u.signed ? (u.first ?? u.seq) : undefined;
-      this.state.unpushed![taskId] = { commit, at, seq, ...(first !== undefined ? { first } : {}) };
+      const held = u && !u.none && !u.signed;
+      this.state.unpushed![taskId] = { commit, at, seq, ...(held ? { first: u.first ?? u.seq, parts: [...this.partsOf(u), { commit, seq }] } : {}) };
     }
     this.state.shas!.push({ commit, seq });
+  }
+
+  // Every unpushed merge of a task, oldest first. An entry stored before parts
+  // existed knows only its first merge and its last.
+  private partsOf(u: Unpushed): Part[] {
+    if (u.parts) return u.parts;
+    const last = { commit: u.commit, seq: u.seq };
+    const first = u.first === undefined ? undefined : (this.state.shas ?? []).find((x) => x.seq === u.first);
+    return first && first.seq !== u.seq ? [first, last] : [last];
   }
 
   // Task ids merged and not pushed yet.
@@ -354,8 +370,16 @@ export class SignoffStore {
     this.state.lastSha = { commit, at };
     this.record(taskId, commit, at);
     if (mark === "none") this.state.unpushed![taskId].none = true;
-    // A re-merge (after a red CI, say) moves the item to the new commit.
-    if (i && signoffState(i) !== "rejected") i.merged = { commit, at, seq: this.state.seq };
+    // A re-merge (after a red CI, say) moves the item to the new commit. A new
+    // merge was not part of what Nil approved: the item waits for him again
+    // (board task 284b8482: fail closed), and keeps its Sign-off changes tasks.
+    if (i && signoffState(i) !== "rejected") {
+      if (i.decision) {
+        Object.assign(i, holdsOf(i));
+        i.decision = null;
+      }
+      i.merged = { commit, at, seq: this.state.seq };
+    }
     // This merge may be the Sign-off changes task an approval waits for.
     for (const x of Object.values(this.state.items)) if (x.decision?.edits === taskId && !x.decision.editsMerged) x.decision.editsMerged = at;
     this.save();
@@ -557,6 +581,9 @@ export class SignoffStore {
       const r = i.decision!.revert;
       if (!r || r.sent || this.sending.has(taskId)) throw new ValidationError("Isomux Main has the revert request already; this rejection cannot be undone");
     } else if (st !== "approved") throw new ValidationError("only an approval or a rejection can be undone");
+    else if (this.pushedMerge(i)) throw new ValidationError("this merge is on GitHub already; it cannot be undone");
+    else if (this.pushingNow() && this.holdSeq(i) <= this.state.pushing!.seq)
+      throw new ValidationError("Isomux Main is pushing this merge to GitHub now; it cannot be undone");
     return i;
   }
 
@@ -585,8 +612,13 @@ export class SignoffStore {
   }
 
   // The message to Main for a rejection.
+  // Every unpushed merge of the task (board task 284b8482: one item covers a
+  // task merged in parts).
   revertText(i: SignoffItem): string {
-    return `/isomux-main revert ${i.taskId} (${i.merged!.commit}): Nil rejected it at sign-off: ${i.decision!.note}`;
+    const u = this.state.unpushed?.[i.taskId];
+    const commits = u ? this.partsOf(u).map((p) => p.commit) : [];
+    if (!commits.some((c) => sameSha(c, i.merged!.commit))) commits.unshift(i.merged!.commit);
+    return `/isomux-main revert ${i.taskId} (${commits.join(" ")}): Nil rejected it at sign-off: ${i.decision!.note}`;
   }
 
   // In memory only: after a restart mid-send the request goes again (a
@@ -643,6 +675,44 @@ export class SignoffStore {
   // closed: whether the board says a task is done or obsolete (or gone); the
   // caller reads the board. Unknown (no reader) counts as open: the safe side.
   pushCheck(closed: (taskId: string) => boolean = () => false): PushCheck {
+    const blockers = this.holdBacks(closed);
+    const limit = blockers.length ? blockers[0].seq : Infinity;
+    const best = (this.state.shas ?? [])
+      .filter((x) => this.pushable(x.seq, limit))
+      .reduce<{ commit: string; seq: number } | null>((a, b) => (!a || b.seq > a.seq ? b : a), null);
+    const seq = best ? best.seq : null;
+    const tasks = seq === null ? [] : Object.entries(this.state.unpushed ?? {}).filter(([, u]) => u.seq <= seq).sort((a, b) => a[1].seq - b[1].seq).map(([id]) => id);
+    const approved = this.visible().filter((i) => signoffState(i) === "approved" && seq !== null && this.itemSeq(i) <= seq).map((i) => i.taskId);
+    const distinct = (xs: { commit: string }[]) => xs.filter((x, k) => !xs.slice(0, k).some((y) => sameSha(x.commit, y.commit))).length;
+    const shas = this.state.shas ?? [];
+    const commits = seq === null ? 0 : distinct(shas.filter((x) => x.seq <= seq));
+    const goSeq = this.shaSeq(this.state.lastPushGo?.commit);
+    const b = blockers[0];
+    let reason = "";
+    if (!this.state.lastSha) reason = "Isomux Main has reported no merge yet";
+    else if (seq === null)
+      reason = b
+        ? b.state === "rejected"
+          ? `rejected ${b.taskId} waits for its revert`
+          : b.state === "edits"
+            ? this.state.unpushed?.[b.edits!]
+              ? `${b.taskId} goes out only with its Sign-off changes task ${b.edits}, which cannot go out yet`
+              : `${b.taskId} waits for its Sign-off changes task ${b.edits} to merge`
+            : b.state === "noitem"
+              ? b.itemPosted
+                ? `${b.taskId}'s sign-off item came after its merge report: Isomux Main reports the merge again`
+                : `${b.taskId} was merged and waits for its sign-off item, or for Isomux Main to report it again with "signoff":"none"`
+              : `${b.taskId}, the oldest item, waits for your approve or reject`
+        : "nothing new to push";
+    else if (goSeq !== undefined && goSeq >= seq) reason = `the push go for ${best!.commit.slice(0, 8)} is sent; it waits for Isomux Main`;
+    const site = this.visible()
+      .filter((i) => this.siteReady(i) && (seq === null || this.itemSeq(i) > seq) && !blockers.some((b) => b.taskId === i.taskId))
+      .map((i) => ({ taskId: i.taskId, commit: i.merged!.commit }));
+    return { ok: reason === "", reason, sha: best ? best.commit : null, seq, approved, tasks, commits, unpushedCommits: distinct(shas), blockers, site };
+  }
+
+  // The items that hold the push point back, oldest first.
+  private holdBacks(closed: (taskId: string) => boolean): PushCheck["blockers"] {
     const blockers: PushCheck["blockers"] = this.visible()
       // A waiting item whose merge is pushed already holds nothing back.
       .filter((i) => signoffState(i) === "rejected" || (signoffState(i) === "waiting" && !this.pushedMerge(i)))
@@ -677,40 +747,13 @@ export class SignoffStore {
       }
     }
     blockers.sort((a, b) => a.seq - b.seq);
-    const limit = lowest();
-    const spans = this.state.spans ?? [];
-    const best = (this.state.shas ?? [])
-      .filter((x) => x.seq < limit && !spans.some((sp) => sp.from <= x.seq && x.seq < sp.to))
-      .reduce<{ commit: string; seq: number } | null>((a, b) => (!a || b.seq > a.seq ? b : a), null);
-    const seq = best ? best.seq : null;
-    const tasks = seq === null ? [] : Object.entries(this.state.unpushed ?? {}).filter(([, u]) => u.seq <= seq).sort((a, b) => a[1].seq - b[1].seq).map(([id]) => id);
-    const approved = this.visible().filter((i) => signoffState(i) === "approved" && seq !== null && this.itemSeq(i) <= seq).map((i) => i.taskId);
-    const distinct = (xs: { commit: string }[]) => xs.filter((x, k) => !xs.slice(0, k).some((y) => sameSha(x.commit, y.commit))).length;
-    const shas = this.state.shas ?? [];
-    const commits = seq === null ? 0 : distinct(shas.filter((x) => x.seq <= seq));
-    const goSeq = this.shaSeq(this.state.lastPushGo?.commit);
-    const b = blockers[0];
-    let reason = "";
-    if (!this.state.lastSha) reason = "Isomux Main has reported no merge yet";
-    else if (seq === null)
-      reason = b
-        ? b.state === "rejected"
-          ? `rejected ${b.taskId} waits for its revert`
-          : b.state === "edits"
-            ? this.state.unpushed?.[b.edits!]
-              ? `${b.taskId} goes out only with its Sign-off changes task ${b.edits}, which cannot go out yet`
-              : `${b.taskId} waits for its Sign-off changes task ${b.edits} to merge`
-            : b.state === "noitem"
-              ? b.itemPosted
-                ? `${b.taskId}'s sign-off item came after its merge report: Isomux Main reports the merge again`
-                : `${b.taskId} was merged and waits for its sign-off item, or for Isomux Main to report it again with "signoff":"none"`
-              : `${b.taskId}, the oldest item, waits for your approve or reject`
-        : "nothing new to push";
-    else if (goSeq !== undefined && goSeq >= seq) reason = `the push go for ${best!.commit.slice(0, 8)} is sent; it waits for Isomux Main`;
-    const site = this.visible()
-      .filter((i) => this.siteReady(i) && (seq === null || this.itemSeq(i) > seq) && !blockers.some((b) => b.taskId === i.taskId))
-      .map((i) => ({ taskId: i.taskId, commit: i.merged!.commit }));
-    return { ok: reason === "", reason, sha: best ? best.commit : null, seq, approved, tasks, commits, unpushedCommits: distinct(shas), blockers, site };
+    return blockers;
+  }
+
+  // A sha Main may push: before every item that holds the push back, and not
+  // between a rejected merge and its revert.
+  private pushable(seq: number, limit: number): boolean {
+    return seq < limit && !(this.state.spans ?? []).some((sp) => sp.from <= seq && seq < sp.to);
   }
 
   // An approved item Main may push alone: one merge not pushed, no Sign-off
@@ -746,14 +789,49 @@ export class SignoffStore {
   }
 
   // The merges not pushed yet (the diagram's Push stage), oldest first. sent:
-  // the last push go included it, so it waits for Main's push report.
-  unpushedList(): { taskId: string; commit: string; at: number; seq: number; sent: boolean; site?: string }[] {
+  // the last push go included it, so it waits for Main's push report. parts:
+  // a task merged in parts, every unpushed merge of it, oldest first.
+  unpushedList(): { taskId: string; commit: string; at: number; seq: number; sent: boolean; site?: string; parts?: string[] }[] {
     const go = this.state.lastPushGo?.commit;
     const same = (a: string) => Boolean(go) && (a.startsWith(go!) || go!.startsWith(a));
     const goSeq = [...(this.state.shas ?? [])].reverse().find((x) => same(x.commit))?.seq;
     return Object.entries(this.state.unpushed ?? {})
       .sort((a, b) => a[1].seq - b[1].seq)
-      .map(([taskId, u]) => ({ taskId, commit: u.commit, at: u.at, seq: u.seq, sent: goSeq !== undefined && u.seq <= goSeq, ...(u.site ? { site: u.site } : {}) }));
+      .map(([taskId, u]) => {
+        const parts = this.partsOf(u);
+        return { taskId, commit: u.commit, at: u.at, seq: u.seq, sent: goSeq !== undefined && u.seq <= goSeq, ...(u.site ? { site: u.site } : {}), ...(parts.length > 1 ? { parts: parts.map((p) => p.commit) } : {}) };
+      });
+  }
+
+  // Isomux Main's push unit, after its CI and right before git push (board
+  // task 284b8482: an undo during the CI must stop the push). Refused unless
+  // the sha is still one Main may push; then an undo of an approval it takes
+  // is refused until Main reports the push (pushed), ends it (pushEnd), or
+  // PUSH_LOCK_MS passes.
+  pushStart(raw: unknown, closed: (taskId: string) => boolean = () => false): { commit: string; seq: number; until: number } {
+    const commit = commitOf(raw);
+    const hit = [...(this.state.shas ?? [])].reverse().find((x) => sameSha(x.commit, commit));
+    if (!hit) throw new ValidationError("no merge or revert reported this commit, or it is pushed already; read push.sha again");
+    const blockers = this.holdBacks(closed);
+    if (!this.pushable(hit.seq, blockers.length ? blockers[0].seq : Infinity))
+      throw new ValidationError(`${commit} is not signed off now (${this.pushCheck(closed).reason || "it is past the push point"}); do not push it`);
+    this.state.pushing = { commit: hit.commit, seq: hit.seq, until: this.now() + PUSH_LOCK_MS };
+    this.save();
+    return this.state.pushing;
+  }
+
+  // The push did not happen (git push failed): undo works again.
+  pushEnd(raw: unknown): { ended: boolean } {
+    const commit = commitOf(raw);
+    const p = this.state.pushing;
+    if (!p || !sameSha(p.commit, commit)) return { ended: false };
+    delete this.state.pushing;
+    this.save();
+    return { ended: true };
+  }
+
+  private pushingNow(): boolean {
+    return Boolean(this.state.pushing && this.state.pushing.until > this.now());
   }
 
   // Main pushed this sha: every merge and revert reported up to it is pushed.
@@ -775,13 +853,27 @@ export class SignoffStore {
     const same = (a: string) => a.startsWith(commit) || commit.startsWith(a);
     const hit = [...this.state.shas!].reverse().find((x) => same(x.commit));
     if (!hit) throw new ValidationError("no merge or revert reported this commit; push the sha of the push go");
+    // The approved items it takes leave the list, as at a push go: it is on
+    // GitHub, so an undo has nothing left to stop (board task 284b8482).
+    for (const i of this.visible())
+      if (signoffState(i) === "approved" && this.itemSeq(i) <= hit.seq) {
+        delete this.state.items[i.taskId];
+        this.images.clear(i.taskId);
+      }
     const out: string[] = [];
     for (const [id, u] of Object.entries(this.state.unpushed!))
       if (u.seq <= hit.seq) {
         delete this.state.unpushed![id];
         out.push(id);
-      } else if (u.first !== undefined && u.first <= hit.seq) delete u.first;
+      } else if (u.first !== undefined && u.first <= hit.seq) {
+        // The parts it took are pushed; the rest stay held together.
+        const parts = this.partsOf(u).filter((p) => p.seq > hit.seq);
+        delete u.first;
+        delete u.parts;
+        if (parts.length > 1) Object.assign(u, { first: parts[0].seq, parts });
+      }
     this.state.shas = this.state.shas!.filter((x) => x.seq > hit.seq);
+    delete this.state.pushing;
     this.state.spans = (this.state.spans ?? []).filter((sp) => sp.to > hit.seq);
     this.save();
     return { pushed: out };
@@ -814,8 +906,9 @@ export class SignoffStore {
     return out;
   }
 
-  meta(): { lastSha: State["lastSha"]; lastPushGo: State["lastPushGo"] } {
-    return { lastSha: this.state.lastSha, lastPushGo: this.state.lastPushGo };
+  // pushing: Isomux Main's push in flight (pushStart), or null.
+  meta(): { lastSha: State["lastSha"]; lastPushGo: State["lastPushGo"]; pushing: State["pushing"] | null } {
+    return { lastSha: this.state.lastSha, lastPushGo: this.state.lastPushGo, pushing: this.pushingNow() ? this.state.pushing! : null };
   }
 }
 

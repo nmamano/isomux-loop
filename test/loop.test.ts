@@ -511,14 +511,16 @@ describe("tick", () => {
     expect(messages[1].text).toBe("/isomux-main tick: 1 tasks wait to merge.");
   });
 
-  test("wakes Isomux Main once per signed-off push point that is not on origin/main", () => {
+  // Board task 284b8482 (gap oneWake): a wake Main lets pass is sent again.
+  test("wakes Isomux Main at every tick for a signed-off push point not on origin/main, except while its push is in flight", () => {
     const none = () => false;
-    expect(pushToWake({ ok: true, sha: "aaa" }, null, none)).toBe("aaa");
-    expect(pushToWake({ ok: true, sha: "aaa" }, "aaa", none)).toBeNull();
-    expect(pushToWake({ ok: true, sha: "bbb" }, "aaa", none)).toBe("bbb");
-    expect(pushToWake({ ok: false, sha: "bbb" }, "aaa", none)).toBeNull();
-    expect(pushToWake({ ok: true, sha: null }, null, none)).toBeNull();
-    expect(pushToWake({ ok: true, sha: "bbb" }, "aaa", (sha) => sha === "bbb")).toBeNull();
+    expect(pushToWake({ ok: true, sha: "aaa" }, false, none)).toBe("aaa");
+    // The same point at the next tick: woken again.
+    expect(pushToWake({ ok: true, sha: "aaa" }, false, none)).toBe("aaa");
+    expect(pushToWake({ ok: true, sha: "aaa" }, true, none)).toBeNull();
+    expect(pushToWake({ ok: false, sha: "bbb" }, false, none)).toBeNull();
+    expect(pushToWake({ ok: true, sha: null }, false, none)).toBeNull();
+    expect(pushToWake({ ok: true, sha: "bbb" }, false, (sha) => sha === "bbb")).toBeNull();
   });
 
   // Board task 4a99bf16: a signed-off site-only merge goes out alone.

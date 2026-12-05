@@ -40,3 +40,7 @@ export const STATUS_CACHE_MS = 20_000;
 // 2026-10-24); a failed request is tried again after REVERT_RETRY_MS.
 export const REVERT_HOLD_MS = 60_000;
 export const REVERT_RETRY_MS = 30_000;
+// How long an undo of an approval waits on Isomux Main's push once it starts
+// (pushStart), when Main reports neither the push nor its end (board task
+// 284b8482). Its push unit gives git push 5 minutes.
+export const PUSH_LOCK_MS = 10 * 60_000;
