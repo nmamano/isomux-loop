@@ -1,4 +1,4 @@
-import { ANNOUNCE_UNTAGGED, ASK_BATCH_MS, NEW_TASKS_MS, CLASSIFY_MS, MAIN_REPO, CLASSIFY_REMIND_MS, DISPATCH_MS, MAIN_NAME, PM_NAME, ROOM_ID, SCOUT_NAME, STATUS_CACHE_MS, TICK_MS, TRIAGE_QUIET_MS, USAGE_MS } from "./config";
+import { ANNOUNCE_UNTAGGED, ASK_BATCH_MS, NEW_TASKS_MS, CLASSIFY_MS, MAIN_REPO, CLASSIFY_REMIND_MS, DISPATCH_MS, MAIN_NAME, PM_NAME, ROOM_ID, SCOUT_NAME, STATUS_CACHE_MS, TICK_MS, TRIAGE_QUIET_MS, USAGE_GUARD_OFF_UNTIL, USAGE_MS } from "./config";
 import { ClosedTimes } from "./closed-times";
 import { type ImageDir } from "./images";
 import { dispatch, dueIn, nilAsks, stallCheck, type StallState, offBoard, parseTag, proposalRefusal, pushToWake, siteToWake, staleCards, status, tick, unclassified, unrecommended, wakeText, type DispatchResult, type Status, type TickResult, withdrawLine } from "./loop";
@@ -209,6 +209,8 @@ POST /api/settings                {"workers": 1-8, "minPriority": "P0"-"P3" | nu
                                   window; at 75% with more than an hour left it lowers workers to 2, at 90% to 1, and after the
                                   reset it puts back the count it saved. A count set by hand meanwhile wins. GET /api/status
                                   usage: last reading, lowered (saved, to, until), log of its changes.
+                                  The guard is off until 2026-12-07 15:00Z (usage.last.offUntil) and comes back on by
+                                  itself: agents go on the office-wide sign-in when this account runs out.
 POST /api/dispatch | /api/tick    run one now (both refuse while paused)
 Smart dispatch (Nil, 2026-11-06): a task names the code areas it changes in one description line,
                                   "Areas: server/agent-manager, ui/chat" (comma-separated; two areas overlap when equal or one is a
@@ -530,7 +532,7 @@ setInterval(() => void runDispatch(), DISPATCH_MS);
 // The 5-hour guard (usage-guard.ts), also while paused: a reset puts back the
 // count it saved. It reads Isomux Main's windows; agents on one account
 // share them.
-const usageGuard = new UsageGuard(dataDir);
+const usageGuard = new UsageGuard(dataDir, USAGE_GUARD_OFF_UNTIL);
 let lastUsage: GuardRun | null = null;
 async function runUsageGuard(): Promise<void> {
   const at = Date.now();
@@ -544,7 +546,7 @@ async function runUsageGuard(): Promise<void> {
       statusCache = null;
       console.log(`usage guard: workers ${step.set} (${step.why})`);
     }
-    lastUsage = { at, ...(w ? { usedPercent: w.usedPercent, resetsAtMs: w.resetsAtMs } : { error: "no 5-hour window in the reading" }), ...(step ? { set: step.set } : {}) };
+    lastUsage = { at, ...(w ? { usedPercent: w.usedPercent, resetsAtMs: w.resetsAtMs } : { error: "no 5-hour window in the reading" }), ...(step ? { set: step.set } : {}), ...(at < usageGuard.offUntil ? { offUntil: usageGuard.offUntil } : {}) };
   } catch (err) {
     lastUsage = { at, error: String(err instanceof Error ? err.message : err) };
   }

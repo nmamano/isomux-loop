@@ -56,4 +56,12 @@ describe("5-hour guard", () => {
     expect(g.step(win(95, -5), 6, T)).toBeNull();
     expect(g.lowered).toBeNull();
   });
+
+  // Isomux PM, 2026-12-05: off until Mon 12-07 15:00Z, then on by itself.
+  test("off until its time: no change at 95%; at that time it lowers again", () => {
+    const g = new UsageGuard(tempDir(), T + 10 * MIN);
+    expect(g.step(win(95, 120), 8, T)).toBeNull();
+    expect(g.lowered).toBeNull();
+    expect(g.step(win(95, 110), 8, T + 10 * MIN)).toMatchObject({ set: 1 });
+  });
 });

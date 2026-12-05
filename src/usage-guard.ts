@@ -42,13 +42,18 @@ type Lowered = { saved: number; to: number; until: number | null };
 export type GuardLog = { at: number; from: number; to: number; why: string };
 type State = { lowered: Lowered | null; log: GuardLog[] };
 
-export type GuardRun = { at: number; usedPercent?: number; resetsAtMs?: number | null; set?: number; error?: string };
+// offUntil: the guard is off and changes nothing until then.
+export type GuardRun = { at: number; usedPercent?: number; resetsAtMs?: number | null; set?: number; error?: string; offUntil?: number };
 
 export class UsageGuard {
   private file: string;
   private state: State;
 
-  constructor(dataDir: string) {
+  // offUntil: until then, step changes nothing (USAGE_GUARD_OFF_UNTIL).
+  constructor(
+    dataDir: string,
+    readonly offUntil = 0,
+  ) {
     this.file = join(dataDir, "usage-guard.json");
     this.state = readJson<State>(this.file, { lowered: null, log: [] });
   }
@@ -65,6 +70,7 @@ export class UsageGuard {
   // count now. A count someone set by hand since the guard lowered it wins:
   // the guard forgets its saved count and does not put it back.
   step(w: Window | null, workers: number, now: number): { set: number; why: string } | null {
+    if (now < this.offUntil) return null;
     // A reading of a window whose reset has passed is stale: it says nothing.
     if (w && w.resetsAtMs !== null && w.resetsAtMs <= now) w = null;
     const low = this.state.lowered;

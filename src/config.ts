@@ -49,3 +49,7 @@ export const REVERT_RETRY_MS = 30_000;
 export const PUSH_LOCK_MS = 10 * 60_000;
 // A stall lasts this long before the app messages Isomux PM (stallCheck).
 export const STALL_MS = 30 * 60_000;
+// The 5-hour guard is off until this time and comes back on by itself (Isomux
+// PM, 2026-12-05: Nil lets agents go on the office-wide sign-in when this
+// account runs out, and the office falls back to it on its own).
+export const USAGE_GUARD_OFF_UNTIL = Date.parse("2026-12-07T15:00:00Z");
