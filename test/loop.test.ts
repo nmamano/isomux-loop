@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ageLine, areasOf, areasOverlap, dispatch, dueIn, freeWorkers, holdings, nilAsks, siteToWake, parseTag, proposalRefusal, pushToWake, readyQueue, staleCards, status, tick, unclassified, unrecommended, wakeText, withdrawLine } from "../src/loop";
+import { ageLine, areasOf, areasOverlap, dispatch, dueIn, freeWorkers, stallCheck, holdings, nilAsks, siteToWake, parseTag, proposalRefusal, pushToWake, readyQueue, staleCards, status, tick, unclassified, unrecommended, wakeText, withdrawLine } from "../src/loop";
 import type { Agent, Office, PatchResult, Task } from "../src/office";
 import type { Author } from "../src/returns";
 
@@ -719,5 +719,57 @@ describe("proposal refusal", () => {
     expect(goneMsg).toContain(done.id);
     expect(closedMsg).not.toContain(ROOM);
     expect(goneMsg).toContain(ROOM);
+  });
+});
+
+// Nil, 2026-12-05: "you need to build in checks for this".
+describe("stall alarm", () => {
+  const MIN = 60_000;
+  const busyAgent = (name: string) => ({ ...agent(name), inFlightTurn: { at: 1 } });
+
+  test("short: a ready task waits and fewer workers are in a turn than n; one alarm per episode, after 30 minutes", () => {
+    const w = [busyAgent("Isomux Worker 1"), agent("Isomux Worker 2"), agent("Isomux Worker 3")];
+    const r = task({ title: "[go | ready] r" });
+    const parked = task({ title: "[go | nil] p", status: "in_progress", assignee: "Isomux Worker 3" });
+    const waits = new Map([[w[1].id, "ask2"]]);
+    const check = (st: object, now: number, tasks = [r, parked]) => stallCheck(w, tasks, 2, null, () => undefined, waits, now, st);
+    let out = check({}, 0);
+    expect([out.alarm, out.state.short?.since, out.state.idle]).toEqual([null, 0, undefined]);
+    expect(check(out.state, 29 * MIN).alarm).toBeNull();
+    out = check(out.state, 30 * MIN);
+    expect(out.alarm?.kind).toBe("short");
+    // The cause names each worker and what it waits on.
+    expect(out.alarm!.text).toContain("Isomux Worker 2");
+    expect(out.alarm!.text).toContain("ask2");
+    expect(out.alarm!.text).toContain(`${parked.id} [nil]`);
+    expect(check(out.state, 90 * MIN).alarm).toBeNull();
+    // The episode ends when no task is ready; a new one alarms again.
+    out = check(out.state, 91 * MIN, [parked]);
+    expect(out.state).toEqual({});
+    out = check(check(out.state, 92 * MIN).state, 122 * MIN);
+    expect(out.alarm?.kind).toBe("short");
+  });
+
+  test("no alarm while n workers are in a turn; a worker whose reviewer is in a turn counts", () => {
+    const r = task({ title: "[go | ready] r" });
+    const w = [busyAgent("Isomux Worker 1"), agent("Isomux Worker 2"), busyAgent("Isomux Reviewer 2")];
+    expect(stallCheck(w, [r], 2, null, () => undefined, new Map(), 0, { short: { since: -60 * MIN } })).toEqual({ state: {}, alarm: null });
+    // With fewer workers than n, the cap is the workers that exist.
+    expect(stallCheck([busyAgent("Isomux Worker 1")], [r], 4, null, () => undefined, new Map(), 0, {}).state).toEqual({});
+  });
+
+  test("idle: no worker in a turn while a task is ready; it covers the short alarm", () => {
+    const r = task({ title: "[go | ready] r" });
+    const w = [agent("Isomux Worker 1"), agent("Isomux Worker 2")];
+    const first = stallCheck(w, [r], 2, null, () => undefined, new Map(), 0, {});
+    expect(first.state).toEqual({ short: { since: 0 }, idle: { since: 0 } });
+    const out = stallCheck(w, [r], 2, null, () => undefined, new Map(), 30 * MIN, first.state);
+    expect(out.alarm?.kind).toBe("idle");
+    expect(out.state).toEqual({ short: { since: 0, alarmed: true }, idle: { since: 0, alarmed: true } });
+  });
+
+  test("a task below the floor is not ready for the alarm", () => {
+    const r = task({ title: "[go | ready] r", priority: "P3" });
+    expect(stallCheck([agent("Isomux Worker 1")], [r], 1, "P1", () => undefined, new Map(), 0, {}).state).toEqual({});
   });
 });

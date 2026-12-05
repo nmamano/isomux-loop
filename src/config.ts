@@ -11,6 +11,8 @@ export const LOOP_PRIORITIES = ["P0", "P1", "P2", "P3"];
 // The member who decides on the app's pages; a kept mark names him.
 export const DECIDER = "Nil";
 export const MAIN_NAME = "Isomux Main";
+// Who gets the stall alarm (Nil, 2026-12-05: "you need to build in checks for this").
+export const PM_NAME = "Isomux PM";
 // Main's checkout: a reported merge or revert sha must resolve there.
 export const MAIN_REPO = "/home/nil/nil/isomux";
 // Reads each merged sign-off item and predicts Nil's decision (Nil, 2026-10-21).
@@ -44,3 +46,5 @@ export const REVERT_RETRY_MS = 30_000;
 // (pushStart), when Main reports neither the push nor its end (board task
 // 284b8482). Its push unit gives git push 5 minutes.
 export const PUSH_LOCK_MS = 10 * 60_000;
+// A stall lasts this long before the app messages Isomux PM (stallCheck).
+export const STALL_MS = 30 * 60_000;

@@ -1,7 +1,7 @@
-import { ANNOUNCE_UNTAGGED, ASK_BATCH_MS, NEW_TASKS_MS, CLASSIFY_MS, MAIN_REPO, CLASSIFY_REMIND_MS, DISPATCH_MS, MAIN_NAME, ROOM_ID, SCOUT_NAME, STATUS_CACHE_MS, TICK_MS, TRIAGE_QUIET_MS, USAGE_MS } from "./config";
+import { ANNOUNCE_UNTAGGED, ASK_BATCH_MS, NEW_TASKS_MS, CLASSIFY_MS, MAIN_REPO, CLASSIFY_REMIND_MS, DISPATCH_MS, MAIN_NAME, PM_NAME, ROOM_ID, SCOUT_NAME, STATUS_CACHE_MS, TICK_MS, TRIAGE_QUIET_MS, USAGE_MS } from "./config";
 import { ClosedTimes } from "./closed-times";
 import { type ImageDir } from "./images";
-import { dispatch, dueIn, nilAsks, offBoard, parseTag, proposalRefusal, pushToWake, siteToWake, staleCards, status, tick, unclassified, unrecommended, wakeText, type DispatchResult, type Status, type TickResult, withdrawLine } from "./loop";
+import { dispatch, dueIn, nilAsks, stallCheck, type StallState, offBoard, parseTag, proposalRefusal, pushToWake, siteToWake, staleCards, status, tick, unclassified, unrecommended, wakeText, type DispatchResult, type Status, type TickResult, withdrawLine } from "./loop";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readJson, writeJson } from "./json-file";
@@ -187,6 +187,11 @@ POST /api/pause | /api/resume     pause stops dispatch and the tick; the first t
                                   waits for the Sign-off Scout (one message) and for the Curator (the new-task wake, which
                                   holds them unless a new task is P0) goes out every 10 minutes, not at the tick
                                   (lastAskBatch: at, scout, reported, changed).
+Stall alarm (Nil, 2026-12-05): after each dispatch the app checks two conditions. short: a ready task waits and fewer
+                                  workers are in a turn than the workers setting (or the workers that exist). idle: a ready
+                                  task waits and no worker is in a turn. A worker whose reviewer is in a turn counts as in
+                                  one. When a condition holds for 30 minutes, Isomux PM gets one message per episode: who holds
+                                  which slot, and on what each parked worker waits. A pause starts the episodes over (stall.json).
 POST /api/returns/:taskId/release  the task no longer goes back to its packet's author or the worker of its last part
                                   (board.returnTo, board.betweenParts): any free worker takes it, and that worker is free for
                                   other tasks. {"released": true | false} (false: no record).
@@ -328,8 +333,39 @@ async function exclusive<T>(fn: () => Promise<T>): Promise<Run<T> | null> {
   }
 }
 
+// The stall alarm's episodes (stallCheck), kept across app restarts.
+const stallFile = join(dataDir, "stall.json");
+let stall = readJson<StallState>(stallFile, {});
+function setStall(next: StallState): void {
+  if (JSON.stringify(next) !== JSON.stringify(stall)) writeJson(stallFile, next);
+  stall = next;
+}
+async function runStallCheck(): Promise<void> {
+  const [tasks, agents] = await Promise.all([office.tasks(), office.agents()]);
+  const waits = await nilAsks(office, agents);
+  const { state, alarm } = stallCheck(agents, tasks, pause.workers, pause.minPriority, (id) => returns.get(id), waits, Date.now(), stall);
+  if (alarm) {
+    const pm = agents.find((a) => a.name === PM_NAME);
+    const sent = pm ? await office.message(alarm.text, pm.id).catch(() => false) : false;
+    if (!sent) {
+      // Not sent: the next dispatch tries again.
+      console.error(`stall alarm (${alarm.kind}) to ${PM_NAME} failed`);
+      const next: StallState = { ...state, [alarm.kind]: { since: state[alarm.kind]!.since } };
+      if (alarm.kind === "idle" && next.short && !stall.short?.alarmed) next.short = { since: next.short.since };
+      setStall(next);
+      return;
+    }
+    console.log(`stall alarm (${alarm.kind}) sent to ${PM_NAME}`);
+  }
+  setStall(state);
+}
+
 async function runDispatch(): Promise<Run<DispatchResult> | null> {
-  if (pause.paused) return null;
+  // A pause is not a stall: the episodes start over after it.
+  if (pause.paused) {
+    setStall({});
+    return null;
+  }
   const run = await exclusive(() => dispatch(office, pause.workers, Date.now(), pause.minPriority, (id) => returns.get(id)));
   if (run) {
     // A task given out no longer goes back: its next packet records its author anew.
@@ -338,6 +374,7 @@ async function runDispatch(): Promise<Run<DispatchResult> | null> {
     statusCache = null;
     if (run.result?.assigned.length) console.log(`dispatch ${JSON.stringify(run.result.assigned)}`);
     if (run.result?.killed.length) console.log(`dispatch: held by a killed worker: ${run.result.killed.join(", ")}`);
+    await runStallCheck().catch((err) => console.error(`stall check: ${err}`));
   }
   return run;
 }

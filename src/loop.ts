@@ -1,7 +1,7 @@
 // Dispatch and tick. The board is the loop's only state: every run reads it
 // fresh and keeps nothing between runs.
 
-import { DECIDER, LOOP_PRIORITIES, MAIN_NAME, ROOM_ID, WORKER_NAMES } from "./config";
+import { DECIDER, LOOP_PRIORITIES, MAIN_NAME, ROOM_ID, STALL_MS, WORKER_NAMES } from "./config";
 import type { Agent, Office, Task } from "./office";
 import type { Author } from "./returns";
 
@@ -549,4 +549,76 @@ export function proposalRefusal(taskIds: string[], tasks: Task[], roomId: string
     parts.push(`not in the loop's room (${roomId}): ${gone.join(", ")}. Move each task to the room (PATCH /api/tasks/<id> with its version and "roomId":"${roomId}") and propose again`);
   if (closed.length) parts.push(`closed (done or obsolete): ${closed.join(", ")}`);
   return parts.length ? `no proposals were taken; tasks ${parts.join("; tasks ")}` : null;
+}
+
+// The stall alarm (Isomux PM, 2026-12-05: at 18:20Z no worker worked while
+// four tasks were ready, and only Nil saw it). Two kinds, each an episode
+// that starts when its condition first holds at a dispatch and ends when it
+// no longer holds; Isomux PM gets one message per episode, after STALL_MS:
+// - short: a ready task waits and fewer workers are in a turn than n (or
+//   than the workers that exist, when fewer exist);
+// - idle: a ready task waits and no worker is in a turn.
+// A worker counts as in a turn while it, or its reviewer (Isomux Reviewer
+// <same number>), runs a turn or has a prompt queued: a worker that waits
+// for its review is working.
+export type StallEpisode = { since: number; alarmed?: true };
+export type StallState = { short?: StallEpisode; idle?: StallEpisode };
+export type StallAlarm = { kind: "short" | "idle"; text: string };
+
+function inTurn(a: Agent | undefined): boolean {
+  return Boolean(a && (a.inFlightTurn || a.pendingPrompt));
+}
+
+export function stallCheck(
+  agents: Agent[],
+  tasks: Task[],
+  n: number,
+  floor: string | null,
+  returnTo: (taskId: string) => Author | undefined,
+  waits: Map<string, string>,
+  now: number,
+  state: StallState,
+): { state: StallState; alarm: StallAlarm | null } {
+  const ready = readyQueue(tasks, floor);
+  const all = workers(agents);
+  const busy = (w: Agent) => inTurn(w) || inTurn(agents.find((a) => a.name === w.name.replace("Worker", "Reviewer")));
+  const active = all.filter(busy).length;
+  const cap = Math.min(n, all.length);
+  const next: StallState = {};
+  const episode = (holds: boolean, old: StallEpisode | undefined): StallEpisode | undefined =>
+    holds ? (old ?? { since: now }) : undefined;
+  next.short = episode(ready.length > 0 && active < cap, state.short);
+  next.idle = episode(ready.length > 0 && all.length > 0 && active === 0, state.idle);
+  const due = (e: StallEpisode | undefined) => Boolean(e && !e.alarmed && now - e.since >= STALL_MS);
+  const kind = due(next.idle) ? "idle" : due(next.short) ? "short" : null;
+  if (!kind) return { state: next, alarm: null };
+  const since = next[kind]!.since;
+  const parts = partHolders(tasks, agents, returnTo);
+  const free = new Set(freeWorkers(agents, tasks, n, waits, new Set(parts.keys())).map((w) => w.id));
+  const lines = all.map((w) => {
+    const held = heldBy(tasks, w).map((t) => `${t.id} [${parseTag(t.title)?.state ?? "untagged"}]`);
+    const outside = heldOutside(tasks, w).map((t) => t.id);
+    const why = [
+      held.length ? `holds ${held.join(", ")}` : "",
+      outside.length ? `holds outside the loop ${outside.join(", ")}` : "",
+      parts.has(w.id) ? `between the parts of ${parts.get(w.id)}` : "",
+      waits.has(w.id) ? `parked on Nil's ask ${waits.get(w.id)}` : "",
+      free.has(w.id) ? "free" : "",
+    ].filter(Boolean);
+    return `- ${w.name}: ${busy(w) ? "in a turn" : "not in a turn"}; ${why.join("; ") || "no slot (above the cap)"}`;
+  });
+  const minutes = Math.round((now - since) / 60_000);
+  const text = [
+    kind === "idle"
+      ? `Loop stall: no worker has been in a turn for ${minutes} minutes while ${ready.length} task(s) are ready.`
+      : `Loop stall: for ${minutes} minutes, ${ready.length} task(s) are ready and fewer workers are in a turn than the cap allows (${active} of ${cap}; workers setting ${n}).`,
+    `Ready: ${ready.slice(0, 8).map((t) => t.id).join(", ")}${ready.length > 8 ? ", ..." : ""}${floor ? ` (floor ${floor})` : ""}.`,
+    "Workers (a worker parked on Nil, or holding only state-nil tasks, holds no slot):",
+    ...lines,
+    "One message per episode: the next comes after this stall ends and a new one lasts 30 minutes. GET /api/status on the loop app has the details.",
+  ].join("\n");
+  next[kind] = { since, alarmed: true };
+  // The idle alarm covers the short one.
+  if (kind === "idle" && next.short) next.short = { ...next.short, alarmed: true };
+  return { state: next, alarm: { kind, text } };
 }
