@@ -189,8 +189,8 @@ POST /api/pause | /api/resume     pause stops dispatch and the tick; the first t
                                   (lastAskBatch: at, scout, reported, changed).
 Stall alarm (Nil, 2026-12-05): after each dispatch the app checks two conditions. short: a ready task waits and fewer
                                   workers are in a turn than the workers setting (or the workers that exist). idle: a ready
-                                  task waits and no worker is in a turn. A worker whose reviewer is in a turn counts as in
-                                  one. When a condition holds for 30 minutes, Isomux PM gets one message per episode: who holds
+                                  task waits and no worker is in a turn. A background command counts as a turn, and a worker
+                                  whose reviewer is in one counts as in one. When a condition holds for 30 minutes, Isomux PM gets one message per episode: who holds
                                   which slot, and on what each parked worker waits. A pause starts the episodes over (stall.json).
 POST /api/returns/:taskId/release  the task no longer goes back to its packet's author or the worker of its last part
                                   (board.returnTo, board.betweenParts): any free worker takes it, and that worker is free for

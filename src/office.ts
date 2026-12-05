@@ -25,6 +25,8 @@ export type Agent = {
   roomId?: string;
   inFlightTurn: unknown | null;
   pendingPrompt?: unknown | null;
+  // Commands the agent runs in the background (a model run, a CI run).
+  backgroundTasks?: { kind: string; startedAt: number }[];
 };
 
 // killed: a 409 because the task's holder is a killed agent (task_held).

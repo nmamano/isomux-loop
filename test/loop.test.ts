@@ -754,6 +754,11 @@ describe("stall alarm", () => {
     const r = task({ title: "[go | ready] r" });
     const w = [busyAgent("Isomux Worker 1"), agent("Isomux Worker 2"), busyAgent("Isomux Reviewer 2")];
     expect(stallCheck(w, [r], 2, null, () => undefined, new Map(), 0, { short: { since: -60 * MIN } })).toEqual({ state: {}, alarm: null });
+    // A background command (a reviewer's model run) counts as a turn.
+    const bg = [busyAgent("Isomux Worker 1"), agent("Isomux Worker 2"), { ...agent("Isomux Reviewer 2"), backgroundTasks: [{ kind: "command", startedAt: 1 }] }];
+    expect(stallCheck(bg, [r], 2, null, () => undefined, new Map(), 0, {}).state).toEqual({});
+    const empty = [busyAgent("Isomux Worker 1"), { ...agent("Isomux Worker 2"), backgroundTasks: [] }];
+    expect(stallCheck(empty, [r], 2, null, () => undefined, new Map(), 0, {}).state).toEqual({ short: { since: 0 } });
     // With fewer workers than n, the cap is the workers that exist.
     expect(stallCheck([busyAgent("Isomux Worker 1")], [r], 4, null, () => undefined, new Map(), 0, {}).state).toEqual({});
   });

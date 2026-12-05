@@ -559,14 +559,15 @@ export function proposalRefusal(taskIds: string[], tasks: Task[], roomId: string
 //   than the workers that exist, when fewer exist);
 // - idle: a ready task waits and no worker is in a turn.
 // A worker counts as in a turn while it, or its reviewer (Isomux Reviewer
-// <same number>), runs a turn or has a prompt queued: a worker that waits
-// for its review is working.
+// <same number>), runs a turn, has a prompt queued, or runs a background
+// command (Isomux PM, 2026-12-05: a reviewer's desktop model run): a worker
+// that waits for its review is working.
 export type StallEpisode = { since: number; alarmed?: true };
 export type StallState = { short?: StallEpisode; idle?: StallEpisode };
 export type StallAlarm = { kind: "short" | "idle"; text: string };
 
 function inTurn(a: Agent | undefined): boolean {
-  return Boolean(a && (a.inFlightTurn || a.pendingPrompt));
+  return Boolean(a && (a.inFlightTurn || a.pendingPrompt || a.backgroundTasks?.length));
 }
 
 export function stallCheck(
