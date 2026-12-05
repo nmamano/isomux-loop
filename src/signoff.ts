@@ -215,6 +215,8 @@ export class SignoffStore {
     // Whether the merge's change applies cleanly on origin/main (Main's
     // cherry-pick of a site push); unknown counts as no.
     private applies: (sha: string) => boolean = () => true,
+    // Whether origin/main has the commit (as of Main's last fetch).
+    private onOrigin: (sha: string) => boolean = () => false,
   ) {
     this.file = join(dataDir, "signoff.json");
     this.state = readJson<State>(this.file, { items: {}, lastSha: null, lastPushGo: null });
@@ -522,6 +524,7 @@ export class SignoffStore {
     const i = this.mergedItem(taskId);
     if (signoffState(i) !== "waiting") throw new ValidationError("only an item that waits for you can be rejected");
     this.checkNotPushing(i, "reject it after the push");
+    this.checkNotOnGitHub(i, "it cannot be rejected");
     const typed = text((raw as Record<string, unknown> | null)?.note, "note", 4000).trim();
     if (!typed) throw new ValidationError("a rejection needs a note");
     const comments = this.commentLines(i, false);
@@ -532,6 +535,7 @@ export class SignoffStore {
   recordReject(taskId: string, note: string, typed = note): SignoffItem {
     const i = this.mergedItem(taskId);
     this.checkNotPushing(i, "reject it after the push");
+    this.checkNotOnGitHub(i, "it cannot be rejected");
     const at = this.now();
     i.decision = { approved: false, note, typed, at, revert: { due: at + REVERT_HOLD_MS } };
     this.remember(i);
@@ -593,8 +597,19 @@ export class SignoffStore {
       if (!r || r.sent || this.sending.has(taskId)) throw new ValidationError("Isomux Main has the revert request already; this rejection cannot be undone");
     } else if (st !== "approved") throw new ValidationError("only an approval or a rejection can be undone");
     else if (this.pushedMerge(i)) throw new ValidationError("this merge is on GitHub already; it cannot be undone");
-    else this.checkNotPushing(i, "it cannot be undone");
+    else {
+      this.checkNotPushing(i, "it cannot be undone");
+      this.checkNotOnGitHub(i, "it cannot be undone");
+    }
     return i;
+  }
+
+  // A merge Main pushed whose /pushed report has not come yet (board task
+  // 284b8482, gap lateReport): origin/main has its merge or one of its parts.
+  private checkNotOnGitHub(i: SignoffItem, then: string): void {
+    const u = this.state.unpushed?.[i.taskId];
+    const commits = [i.merged!.commit, ...(u ? this.partsOf(u).map((p) => p.commit) : [])];
+    if (commits.some((c) => this.onOrigin(c))) throw new ValidationError(`this task's merge is on GitHub already; ${then}`);
   }
 
   // While Isomux Main's push is in flight, nothing may change the decision on

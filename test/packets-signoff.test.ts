@@ -1184,4 +1184,22 @@ describe("push gate", () => {
     expect(() => s.pushStart({ commit: "bbbbbbb2" })).toThrow(ValidationError);
     expect(s.meta().lastPushGo).toBeNull();
   });
+
+  // Gap lateReport: the push went out, its /pushed report has not come yet.
+  test("an approval or a rejection is final once origin/main has the merge, reported or not", () => {
+    const origin = new Set<string>();
+    const s = new SignoffStore(tempDir(), Date.now, (x) => x, () => null, () => true, (c) => origin.has(c));
+    for (const id of ["t1", "t2"]) s.put({ ...item, taskId: id });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t2", { commit: "bbbbbbb2" });
+    s.merged("t2", { commit: "ccccccc3" });
+    s.approve("t1");
+    origin.add("aaaaaaa1");
+    expect(() => s.checkUndo("t1")).toThrow(ValidationError);
+    // A task merged in parts: one part on GitHub is enough.
+    expect(s.checkReject("t2", { note: "no" }).typed).toBe("no");
+    origin.add("bbbbbbb2");
+    expect(() => s.checkReject("t2", { note: "no" })).toThrow(ValidationError);
+    expect(() => s.recordReject("t2", "no")).toThrow(ValidationError);
+  });
 });

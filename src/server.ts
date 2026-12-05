@@ -67,7 +67,7 @@ function appliesOnOrigin(sha: string): boolean {
   }
   return appliesCache.get(key)!;
 }
-const signoff = new SignoffStore(dataDir, Date.now, resolveSha, mergePaths, appliesOnOrigin);
+const signoff = new SignoffStore(dataDir, Date.now, resolveSha, mergePaths, appliesOnOrigin, onOrigin);
 // Whether origin/main has a merge's change already (board task 5e5af4b7): the
 // change applied to origin/main gives origin/main's own tree. Cached per
 // origin/main sha.
@@ -287,8 +287,8 @@ Nil's buttons on the Sign-off tab: approve (optional {"note"}; with a note or co
 "[go | ready] Sign-off changes: <title>" task with them, and the item holds the push point back, as a blocker with
 state "edits", until that task is closed unmerged, or merged and inside the push point, so the item goes out only with
 it; a new item for the task, a re-merge or an undo keeps that hold, so the next approval waits for it too);
-reject (a note, plus any comments; the app messages Main "/isomux-main revert ..." a minute later, and the item's
-"revertIn" counts down to it); undo (an approval until the push go or Main's push, a rejection until Main gets the revert request;
+reject (a note, plus any comments; refused once origin/main has the merge; the app messages Main "/isomux-main revert ..." a minute later, and the item's
+"revertIn" counts down to it); undo (an approval until the push go, Main's push, or origin/main has the merge, a rejection until Main gets the revert request;
 an unstarted Sign-off changes task the approval filed is closed as obsolete, a started one stays and "edits" says
 why); and "Push" on the Push tab
 (messages Main "/isomux-main push go ..."). Comments are saved as Nil types
