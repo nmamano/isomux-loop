@@ -287,6 +287,7 @@ export class SignoffStore {
     const old = this.state.items[taskId];
     if (old && signoffState(old) === "rejected")
       throw new ValidationError("Nil rejected this task's last item; Isomux Main must report the revert first");
+    if (old) this.checkNotPushing(old, "post its item again after the push");
     const copy = r.copy === undefined ? [] : r.copy;
     if (!Array.isArray(copy) || copy.length > 50) throw new ValidationError("copy must be an array of at most 50 entries");
     const item: SignoffItem = {
@@ -371,10 +372,14 @@ export class SignoffStore {
     this.record(taskId, commit, at);
     if (mark === "none") this.state.unpushed![taskId].none = true;
     // A re-merge (after a red CI, say) moves the item to the new commit. A new
-    // merge was not part of what Nil approved: the item waits for him again
-    // (board task 284b8482: fail closed), and keeps its Sign-off changes tasks.
-    if (i && signoffState(i) !== "rejected") {
-      if (i.decision) {
+    // merge was not part of what Nil approved: an approved item waits for him
+    // again (board task 284b8482: fail closed), and keeps its Sign-off changes
+    // tasks.
+    // A rejected item moves too: its rejection covers the new part, and an
+    // undo of it must hold the push back from the task's first part (board
+    // task 284b8482, gap rejectedPart).
+    if (i) {
+      if (i.decision?.approved) {
         Object.assign(i, holdsOf(i));
         i.decision = null;
       }
@@ -468,7 +473,10 @@ export class SignoffStore {
     const i = this.mergedItem(taskId);
     if (signoffState(i) !== "waiting") throw new ValidationError("only an item that waits for you can be approved");
     const note = text((raw as Record<string, unknown> | null)?.note, "note", 4000, false).trim();
-    return { item: i, note, filesTask: Boolean(note) || this.commentLines(i, false).length > 0 };
+    const filesTask = Boolean(note) || this.commentLines(i, false).length > 0;
+    // Changes asked for now would not go out with the push in flight.
+    if (filesTask) this.checkNotPushing(i, "approve it without a note or comments, or wait for the push");
+    return { item: i, note, filesTask };
   }
 
   // The Sign-off changes task's description: Nil's note word for word, then his comments.
@@ -487,6 +495,7 @@ export class SignoffStore {
   approve(taskId: string, editsTaskId?: string, note = ""): SignoffItem {
     const i = this.mergedItem(taskId);
     if (signoffState(i) !== "waiting") throw new ValidationError("only an item that waits for you can be approved");
+    if (editsTaskId) this.checkNotPushing(i, "approve it without a note or comments, or wait for the push");
     i.decision = { approved: true, note, at: this.now(), ...(editsTaskId ? { edits: editsTaskId } : {}) };
     this.remember(i);
     this.save();
@@ -512,6 +521,7 @@ export class SignoffStore {
   checkReject(taskId: string, raw: unknown): { item: SignoffItem; note: string; typed: string } {
     const i = this.mergedItem(taskId);
     if (signoffState(i) !== "waiting") throw new ValidationError("only an item that waits for you can be rejected");
+    this.checkNotPushing(i, "reject it after the push");
     const typed = text((raw as Record<string, unknown> | null)?.note, "note", 4000).trim();
     if (!typed) throw new ValidationError("a rejection needs a note");
     const comments = this.commentLines(i, false);
@@ -521,6 +531,7 @@ export class SignoffStore {
   // The revert request waits REVERT_HOLD_MS (sendDueReverts sends it).
   recordReject(taskId: string, note: string, typed = note): SignoffItem {
     const i = this.mergedItem(taskId);
+    this.checkNotPushing(i, "reject it after the push");
     const at = this.now();
     i.decision = { approved: false, note, typed, at, revert: { due: at + REVERT_HOLD_MS } };
     this.remember(i);
@@ -582,9 +593,15 @@ export class SignoffStore {
       if (!r || r.sent || this.sending.has(taskId)) throw new ValidationError("Isomux Main has the revert request already; this rejection cannot be undone");
     } else if (st !== "approved") throw new ValidationError("only an approval or a rejection can be undone");
     else if (this.pushedMerge(i)) throw new ValidationError("this merge is on GitHub already; it cannot be undone");
-    else if (this.pushingNow() && this.holdSeq(i) <= this.state.pushing!.seq)
-      throw new ValidationError("Isomux Main is pushing this merge to GitHub now; it cannot be undone");
+    else this.checkNotPushing(i, "it cannot be undone");
     return i;
+  }
+
+  // While Isomux Main's push is in flight, nothing may change the decision on
+  // a merge it takes (board task 284b8482, gap decideDuringPush).
+  private checkNotPushing(i: SignoffItem, then: string): void {
+    if (i.merged && !this.pushedMerge(i) && this.pushingNow() && this.holdSeq(i) <= this.state.pushing!.seq)
+      throw new ValidationError(`Isomux Main is pushing this task's merge to GitHub now; ${then}`);
   }
 
   // The item waits for Nil again; the note comes back for his field. A
@@ -645,7 +662,7 @@ export class SignoffStore {
   // merge with that commit (a push or a sweep took it).
   private pushedMerge(i: SignoffItem): boolean {
     const u = this.state.unpushed?.[i.taskId];
-    return Boolean(i.merged) && !(u && sameSha(u.commit, i.merged!.commit));
+    return Boolean(i.merged) && !(u && this.partsOf(u).some((p) => sameSha(p.commit, i.merged!.commit)));
   }
 
   // An item's merge in report order. Items from before seq existed: their
@@ -712,7 +729,10 @@ export class SignoffStore {
   }
 
   // The items that hold the push point back, oldest first.
-  private holdBacks(closed: (taskId: string) => boolean): PushCheck["blockers"] {
+  // cap: the seq just past a sha Main pushes, when it is older than the
+  // point: a Sign-off changes task merged after the sha holds its item back
+  // (board task 284b8482, gap oldPointEdits).
+  private holdBacks(closed: (taskId: string) => boolean, cap = Infinity): PushCheck["blockers"] {
     const blockers: PushCheck["blockers"] = this.visible()
       // A waiting item whose merge is pushed already holds nothing back.
       .filter((i) => signoffState(i) === "rejected" || (signoffState(i) === "waiting" && !this.pushedMerge(i)))
@@ -731,7 +751,7 @@ export class SignoffStore {
     // board closes it, a merged one until the push point takes that merge.
     // Each new hold can lower the point, so repeat until none is added. An
     // item Main pushed already has nothing left to hold.
-    const lowest = () => (blockers.length ? Math.min(...blockers.map((b) => b.seq)) : Infinity);
+    const lowest = () => Math.min(cap, ...blockers.map((b) => b.seq));
     for (let added = true; added; ) {
       added = false;
       for (const i of this.visible()) {
@@ -812,9 +832,13 @@ export class SignoffStore {
     const commit = commitOf(raw);
     const hit = [...(this.state.shas ?? [])].reverse().find((x) => sameSha(x.commit, commit));
     if (!hit) throw new ValidationError("no merge or revert reported this commit, or it is pushed already; read push.sha again");
-    const blockers = this.holdBacks(closed);
-    if (!this.pushable(hit.seq, blockers.length ? blockers[0].seq : Infinity))
-      throw new ValidationError(`${commit} is not signed off now (${this.pushCheck(closed).reason || "it is past the push point"}); do not push it`);
+    const blockers = this.holdBacks(closed, hit.seq + 1);
+    if (!this.pushable(hit.seq, blockers.length ? blockers[0].seq : Infinity)) {
+      this.dropPushGo(commit);
+      const b = blockers[0];
+      const why = b && b.seq <= hit.seq ? (b.state === "edits" ? `${b.taskId} waits for its Sign-off changes task ${b.edits}` : `${b.taskId} is ${b.state}`) : "it is between a rejected merge and its revert";
+      throw new ValidationError(`${commit} is not signed off now (${why}); do not push it`);
+    }
     this.state.pushing = { commit: hit.commit, seq: hit.seq, until: this.now() + PUSH_LOCK_MS };
     this.save();
     return this.state.pushing;
@@ -823,11 +847,25 @@ export class SignoffStore {
   // The push did not happen (git push failed): undo works again.
   pushEnd(raw: unknown): { ended: boolean } {
     const commit = commitOf(raw);
+    this.dropPushGo(commit);
     const p = this.state.pushing;
-    if (!p || !sameSha(p.commit, commit)) return { ended: false };
+    if (!p || !sameSha(p.commit, commit)) {
+      this.save();
+      return { ended: false };
+    }
     delete this.state.pushing;
     this.save();
     return { ended: true };
+  }
+
+  // A push go for a sha that did not go out: push.ok and the tick's wake
+  // come back for it (board task 284b8482, gap failedGo).
+  private dropPushGo(commit: string): void {
+    const go = this.state.lastPushGo;
+    if (go && sameSha(go.commit, commit)) {
+      this.state.lastPushGo = null;
+      this.save();
+    }
   }
 
   private pushingNow(): boolean {

@@ -253,9 +253,11 @@ POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by han
 POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list. The
                                   revert request names every unpushed merge of the task (unpushed[].parts); revert them all.
 POST /api/signoff/push-start      Isomux Main's push unit, after its CI and right before git push: {"commit"}. 400 when the
-                                  sha is not one Main may push now (Nil undid an approval, say): do not push. Else an undo
-                                  of an approval the push takes is refused until /pushed, /push-end or 10 minutes.
-POST /api/signoff/push-end        {"commit"}: the push started with push-start did not happen; undo works again.
+                                  sha is not one Main may push now (Nil undid an approval, say, or a Sign-off changes task
+                                  merged after the sha): do not push. Else, until /pushed, /push-end or 10 minutes, no
+                                  undo, rejection, new post or approval with changes touches an item the push takes.
+POST /api/signoff/push-end        {"commit"}: the push started with push-start did not happen; Nil's buttons work again.
+                                  push-end, and a refused push-start, clear a push go for that sha, so push.ok comes back.
 POST /api/signoff/pushed          Isomux Main after every push: {"commit"} (the sha it pushed). Every merge reported up to
                                   that sha leaves the Push state, and the approved items it takes leave the list; returns {"pushed":[taskIds]}. A merge whose change
                                   origin/main has already (a fix cherry-picked and pushed alone) leaves the unpushed list by

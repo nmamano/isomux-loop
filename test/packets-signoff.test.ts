@@ -1102,4 +1102,86 @@ describe("push gate", () => {
     back.recordReject("t1", "no");
     expect(back.revertText(back.get("t1")!)).toContain("(aaaaaaa1 bbbbbbb2)");
   });
+
+  // Gap decideDuringPush: nothing changes the decision on a merge the push takes.
+  test("while Main's push is in flight, its items cannot be rejected, posted again, or approved with changes", () => {
+    const s = new SignoffStore(tempDir());
+    for (const id of ["t1", "t2"]) s.put({ ...item, taskId: id });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t2", { commit: "bbbbbbb2" });
+    s.approve("t1");
+    s.pushStart({ commit: "aaaaaaa1" });
+    expect(() => s.put(item)).toThrow(ValidationError);
+    // A new part sends the item back to waiting; Nil still cannot change what the push takes.
+    s.merged("t1", { commit: "ccccccc3" });
+    expect(signoffState(s.get("t1")!)).toBe("waiting");
+    expect(() => s.checkReject("t1", { note: "no" })).toThrow(ValidationError);
+    expect(() => s.recordReject("t1", "no")).toThrow(ValidationError);
+    expect(() => s.checkApprove("t1", { note: "fix this" })).toThrow(ValidationError);
+    expect(() => s.approve("t1", "edit1aaa")).toThrow(ValidationError);
+    expect(s.checkApprove("t1").filesTask).toBe(false);
+    // t2 is past the sha: Nil decides on it as usual.
+    expect(s.checkReject("t2", { note: "no" }).typed).toBe("no");
+    s.pushed({ commit: "aaaaaaa1" });
+    expect(s.checkReject("t1", { note: "no" }).typed).toBe("no");
+  });
+
+  // Gap rejectedPart: a part reported after the rejection, then an undo.
+  test("a part reported after a rejection moves the item, so an undo holds the push from the first part", () => {
+    const s = new SignoffStore(tempDir());
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.recordReject("t1", "no");
+    s.merged("t1", { commit: "bbbbbbb2" });
+    expect([signoffState(s.get("t1")!), s.get("t1")!.merged!.commit]).toEqual(["rejected", "bbbbbbb2"]);
+    s.undo("t1");
+    expect(s.pushCheck()).toMatchObject({ ok: false, sha: null, blockers: [{ taskId: "t1", state: "waiting", seq: 1 }] });
+  });
+
+  test("an item on an earlier unpushed part of its task still holds the push back", () => {
+    const dir = tempDir();
+    const s = new SignoffStore(dir);
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t1", { commit: "bbbbbbb2" });
+    // The stored shape: the item kept the first part.
+    const file = join(dir, "signoff.json");
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    raw.items.t1.merged = { commit: "aaaaaaa1", at: 1, seq: 1 };
+    writeFileSync(file, JSON.stringify(raw));
+    expect(new SignoffStore(dir).pushCheck()).toMatchObject({ ok: false, blockers: [{ taskId: "t1", state: "waiting", seq: 1 }] });
+  });
+
+  // Gap oldPointEdits: a sha older than the point and a changes task merged after it.
+  test("push-start refuses a sha that takes an approved item without the changes task merged after it", () => {
+    const s = new SignoffStore(tempDir());
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.approve("t1", "edit1aaa");
+    s.merged("other", { commit: "bbbbbbb2", signoff: "none" });
+    s.merged("edit1aaa", { commit: "ccccccc3", signoff: "none" });
+    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "ccccccc3" });
+    expect(() => s.pushStart({ commit: "bbbbbbb2" })).toThrow(ValidationError);
+    expect(s.pushStart({ commit: "ccccccc3" })).toMatchObject({ commit: "ccccccc3" });
+  });
+
+  // Gap failedGo: a push go whose push did not happen.
+  test("a push that ends without going out, or is refused, clears the push go for its sha", () => {
+    const s = new SignoffStore(tempDir());
+    for (const id of ["t1", "t2"]) s.put({ ...item, taskId: id });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("t2", { commit: "bbbbbbb2" });
+    s.approve("t1");
+    s.recordPushGo("aaaaaaa1");
+    expect(s.pushCheck()).toMatchObject({ ok: false, sha: "aaaaaaa1" });
+    s.pushStart({ commit: "aaaaaaa1" });
+    s.pushEnd({ commit: "aaaaaaa1" });
+    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "aaaaaaa1" });
+    s.recordPushGo("aaaaaaa1");
+    expect(() => s.pushStart({ commit: "bbbbbbb2" })).toThrow(ValidationError);
+    expect(s.pushCheck()).toMatchObject({ ok: false, sha: "aaaaaaa1" });
+    s.recordPushGo("bbbbbbb2");
+    expect(() => s.pushStart({ commit: "bbbbbbb2" })).toThrow(ValidationError);
+    expect(s.meta().lastPushGo).toBeNull();
+  });
 });
