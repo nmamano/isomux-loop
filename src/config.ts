@@ -4,7 +4,7 @@ export const OFFICE = "http://localhost:4000";
 export const ROOM_ID = "e6818e47";
 // N workers work at once (freeWorkers); Nil sets N on the status page (1 to
 // MAX_WORKERS). Worker K pairs with Isomux Reviewer K.
-export const WORKER_NAMES = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `Isomux Worker ${n}`);
+export const WORKER_NAMES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `Isomux Worker ${n}`);
 export const MAX_WORKERS = WORKER_NAMES.length;
 export const DEFAULT_WORKERS = 2;
 // The priorities the loop dispatches, highest first.

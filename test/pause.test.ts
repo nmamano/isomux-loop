@@ -4,7 +4,7 @@ import { ValidationError } from "../src/store";
 import { tempDir } from "./tmp";
 
 describe("worker count setting", () => {
-  test("defaults to 2, accepts 1 to 8, keeps the pause state, and survives a reload", () => {
+  test("defaults to 2, accepts 1 to 10, keeps the pause state, and survives a reload", () => {
     const dir = tempDir();
     const p = new PauseFlag(dir);
     expect(p.workers).toBe(2);
@@ -12,7 +12,7 @@ describe("worker count setting", () => {
     p.update({ workers: 4 });
     const again = new PauseFlag(dir);
     expect([again.workers, again.paused, again.since]).toEqual([4, true, 7]);
-    for (const bad of [0, 9, 2.5, "x", null]) expect(() => again.update({ workers: bad })).toThrow(ValidationError);
+    for (const bad of [0, 11, 2.5, "x", null]) expect(() => again.update({ workers: bad })).toThrow(ValidationError);
     expect(new PauseFlag(dir).workers).toBe(4);
   });
 });
@@ -32,7 +32,7 @@ describe("priority floor setting", () => {
     for (const bad of ["P4", "p1", 1, "", {}]) expect(() => again.update({ minPriority: bad })).toThrow(ValidationError);
     // A bad field changes nothing, also the good one beside it.
     expect(() => again.update({ workers: 5, minPriority: "P9" })).toThrow(ValidationError);
-    expect(() => again.update({ workers: 9, minPriority: "P0" })).toThrow(ValidationError);
+    expect(() => again.update({ workers: 11, minPriority: "P0" })).toThrow(ValidationError);
     expect([new PauseFlag(dir).workers, new PauseFlag(dir).minPriority]).toEqual([3, "P1"]);
     again.update({ minPriority: null });
     expect(new PauseFlag(dir).minPriority).toBeNull();

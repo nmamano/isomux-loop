@@ -869,7 +869,7 @@ function renderStatus() {
   }
   h += '<div class="row"><span class="label"' + tip("pairs") + ">Worker/reviewer pairs " + q("pairs") + "</span>" +
     helpBox(["pairs"], "pairs") +
-    [1, 2, 3, 4, 5, 6, 7, 8].map((n) => '<button class="chip' + (n === s.workers ? " on" : "") + '" data-workers="' + n + '"' + tip("pairs") + ">" + n + "</button>").join("") +
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => '<button class="chip' + (n === s.workers ? " on" : "") + '" data-workers="' + n + '"' + tip("pairs") + ">" + n + "</button>").join("") +
     '<div class="small">The loop dispatches to Workers 1 to ' + s.workers + ". Lowering it takes no task away." + usageLine(s.usage) + "</div></div>";
   h += '<div class="row"><span class="label"' + tip("floor") + ">Priorities " + q("floor") + "</span>" +
     helpBox(["floor"], "floor") +
