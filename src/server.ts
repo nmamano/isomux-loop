@@ -209,8 +209,7 @@ POST /api/settings                {"workers": 1-10, "minPriority": "P0"-"P3" | n
                                   window; at 75% with more than an hour left it lowers workers to 2, at 90% to 1, and after the
                                   reset it puts back the count it saved. A count set by hand meanwhile wins. GET /api/status
                                   usage: last reading, lowered (saved, to, until), log of its changes.
-                                  The guard is off until 2026-12-07 15:00Z (usage.last.offUntil) and comes back on by
-                                  itself: agents go on the office-wide sign-in when this account runs out.
+                                  USAGE_GUARD_OFF_UNTIL in src/config.ts can turn it off until a time (usage.last.offUntil).
 POST /api/dispatch | /api/tick    run one now (both refuse while paused)
 Smart dispatch (Nil, 2026-11-06): a task names the code areas it changes in one description line,
                                   "Areas: server/agent-manager, ui/chat" (comma-separated; two areas overlap when equal or one is a
