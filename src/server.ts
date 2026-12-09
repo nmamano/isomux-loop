@@ -262,7 +262,7 @@ GET  /api/signoff/history?limit=  Nil's sign-off decisions, newest first (max 30
 POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by hand for an approved item. The item then holds
                                   the push point back (state "edits") as for one an approval filed.
 POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list. The
-                                  revert request names every unpushed merge of the task (unpushed[].parts); revert them all.
+                                  revert request names every merge the item covers (items[].covered), pushed parts too; revert them all.
 POST /api/signoff/push-start      Isomux Main's push unit, after its CI and right before git push: {"commit"}. 400 when the
                                   sha is not one Main may push now (Nil undid an approval, say, or a Sign-off changes task
                                   merged after the sha): do not push. Else, until /pushed, /push-end or 10 minutes, no

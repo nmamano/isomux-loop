@@ -1202,4 +1202,39 @@ describe("push gate", () => {
     expect(() => s.checkReject("t2", { note: "no" })).toThrow(ValidationError);
     expect(() => s.recordReject("t2", "no")).toThrow(ValidationError);
   });
+
+  // Gap pushedPart: a push takes the first part while the item stays for the second.
+  test("an approval whose first part a push took cannot be undone; a later rejection reverts that part too", () => {
+    const origin = new Set<string>();
+    const s = new SignoffStore(tempDir(), Date.now, (x) => x, () => null, () => true, (c) => origin.has(c));
+    s.put(item);
+    s.put({ ...item, taskId: "other" });
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("other", { commit: "bbbbbbb2" });
+    s.merged("t1", { commit: "ccccccc3" });
+    s.approve("t1");
+    // "other" waits, so the point is the first part.
+    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "aaaaaaa1" });
+    s.pushed({ commit: "aaaaaaa1" });
+    origin.add("aaaaaaa1");
+    expect([signoffState(s.get("t1")!), s.get("t1")!.covered]).toEqual(["approved", ["aaaaaaa1", "ccccccc3"]]);
+    expect(() => s.checkUndo("t1")).toThrow(ValidationError);
+    // A third part sends the item back to waiting; a rejection now reverts every part.
+    s.merged("t1", { commit: "ddddddd4" });
+    s.recordReject("t1", "no");
+    expect(s.revertText(s.get("t1")!)).toContain("(aaaaaaa1 ccccccc3 ddddddd4)");
+  });
+
+  test("covered survives a new post and a restart", () => {
+    const dir = tempDir();
+    const s = new SignoffStore(dir);
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.merged("other", { commit: "bbbbbbb2", signoff: "none" });
+    s.merged("t1", { commit: "ccccccc3" });
+    s.approve("t1");
+    s.pushed({ commit: "aaaaaaa1" });
+    s.put(item);
+    expect(new SignoffStore(dir).get("t1")!.covered).toEqual(["aaaaaaa1", "ccccccc3"]);
+  });
 });

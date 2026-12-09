@@ -61,6 +61,10 @@ export type SignoffItem = {
   // an undo keeps them, so the next approval still waits for them (board
   // task e9ec0fc8: fail closed).
   holds?: string[];
+  // Every merge of the task this item has covered, oldest first, pushed ones
+  // too (board task 284b8482, gap pushedPart: a push can take the first part
+  // of a task while its item stays for the next).
+  covered?: string[];
 };
 export type SignoffState = "unmerged" | "waiting" | "approved" | "rejected";
 
@@ -318,6 +322,7 @@ export class SignoffStore {
       // (board task 78733adf, 2026-11-16: a slice's new item took the pushed
       // merge of the slice before and held every push).
       merged: old?.merged && !this.pushedMerge(old) ? old.merged : null,
+      ...(old?.merged && !this.pushedMerge(old) ? { covered: this.coveredCommits(old) } : {}),
       decision: null,
       reverted: null,
       ...holdsOf(old),
@@ -365,7 +370,10 @@ export class SignoffStore {
       // report, or the "none" mark): it keeps its place in push order.
       if (mark === "none") u.none = true;
       if (mark === "item") delete u.none;
-      if (i && signoffState(i) !== "rejected") i.merged = { commit: u.commit, at: u.at, seq: u.seq };
+      if (i && signoffState(i) !== "rejected") {
+        i.merged = { commit: u.commit, at: u.at, seq: u.seq };
+        i.covered = this.coveredCommits(i);
+      }
       this.save();
       return { signoff: Boolean(i) };
     }
@@ -385,7 +393,10 @@ export class SignoffStore {
         Object.assign(i, holdsOf(i));
         i.decision = null;
       }
+      // Covered before the move keeps the merge it leaves.
+      i.covered = this.coveredCommits(i);
       i.merged = { commit, at, seq: this.state.seq };
+      i.covered = this.coveredCommits(i);
     }
     // This merge may be the Sign-off changes task an approval waits for.
     for (const x of Object.values(this.state.items)) if (x.decision?.edits === taskId && !x.decision.editsMerged) x.decision.editsMerged = at;
@@ -599,9 +610,21 @@ export class SignoffStore {
     else if (this.pushedMerge(i)) throw new ValidationError("this merge is on GitHub already; it cannot be undone");
     else {
       this.checkNotPushing(i, "it cannot be undone");
-      this.checkNotOnGitHub(i, "it cannot be undone");
+      // Every part the approval covered, also one a push took already.
+      if (this.coveredCommits(i).some((c) => this.onOrigin(c)))
+        throw new ValidationError("a merge this approval covers is on GitHub already; it cannot be undone");
     }
     return i;
+  }
+
+  // The item's covered merges, then its task's unpushed parts and its own
+  // merge (an item stored before covered existed has only those).
+  private coveredCommits(i: SignoffItem): string[] {
+    const u = this.state.unpushed?.[i.taskId];
+    const out = [...(i.covered ?? [])];
+    for (const c of [...(u ? this.partsOf(u).map((p) => p.commit) : []), ...(i.merged ? [i.merged.commit] : [])])
+      if (!out.some((x) => sameSha(x, c))) out.push(c);
+    return out;
   }
 
   // A merge Main pushed whose /pushed report has not come yet (board task
@@ -643,13 +666,11 @@ export class SignoffStore {
     });
   }
 
-  // The message to Main for a rejection.
-  // Every unpushed merge of the task (board task 284b8482: one item covers a
-  // task merged in parts).
+  // The message to Main for a rejection: every merge the item covers (board
+  // task 284b8482: one item covers a task merged in parts).
+  // Pushed parts too (gap pushedPart): the task leaves main as a whole.
   revertText(i: SignoffItem): string {
-    const u = this.state.unpushed?.[i.taskId];
-    const commits = u ? this.partsOf(u).map((p) => p.commit) : [];
-    if (!commits.some((c) => sameSha(c, i.merged!.commit))) commits.unshift(i.merged!.commit);
+    const commits = this.coveredCommits(i);
     return `/isomux-main revert ${i.taskId} (${commits.join(" ")}): Nil rejected it at sign-off: ${i.decision!.note}`;
   }
 
