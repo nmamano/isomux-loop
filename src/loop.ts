@@ -146,10 +146,21 @@ export function holdings(agents: Agent[], tasks: Task[]): Holding[] {
 // waits: worker id -> its oldest open ask for Nil. engaged: workers that
 // work and hold no task on the board (between the parts of a task, or given
 // a task in this dispatch).
-export function freeWorkers(agents: Agent[], tasks: Task[], n: number, waits: Map<string, string> = new Map(), engaged: Set<string> = new Set()): Agent[] {
+// parked: workers that take no task and hold no slot (between the parts of
+// a task that waits).
+export function freeWorkers(
+  agents: Agent[],
+  tasks: Task[],
+  n: number,
+  waits: Map<string, string> = new Map(),
+  engaged: Set<string> = new Set(),
+  parked: Set<string> = new Set(),
+): Agent[] {
   const all = workers(agents);
-  const working = all.filter((w) => engaged.has(w.id) || works(tasks, w)).length;
-  return all.filter((w) => !engaged.has(w.id) && !busyWith(tasks, w) && !waits.has(w.id)).slice(0, Math.max(0, n - working));
+  const working = all.filter((w) => engaged.has(w.id) || (!parked.has(w.id) && works(tasks, w))).length;
+  return all
+    .filter((w) => !engaged.has(w.id) && !parked.has(w.id) && !busyWith(tasks, w) && !waits.has(w.id))
+    .slice(0, Math.max(0, n - working));
 }
 
 // A worker that holds a slot: a task in progress in a state other than nil,
@@ -221,6 +232,22 @@ export function partHolders(tasks: Task[], agents: Agent[], returnTo: (taskId: s
     if (w && !out.has(w.id)) out.set(w.id, t.id);
   }
   return out;
+}
+
+// A task between parts whose state waits ("nil", "after <task id>", "after
+// push", "S4 (B) after push") holds no slot: its worker takes no other task,
+// but a spare worker above n takes the slot (Isomux PM, 2026-12-16: Worker 4
+// held a slot for days on a part that waited for a push). Splits
+// partHolders into the workers that hold a slot and the parked ones.
+const PART_WAITS = /^nil$|(^|\s)after\s/i;
+export function partSlots(tasks: Task[], parts: Map<string, string>): { engaged: Set<string>; parked: Set<string> } {
+  const engaged = new Set<string>();
+  const parked = new Set<string>();
+  for (const [worker, id] of parts) {
+    const state = parseTag(tasks.find((t) => t.id === id)?.title ?? "")?.state ?? "";
+    (PART_WAITS.test(state) ? parked : engaged).add(worker);
+  }
+  return { engaged, parked };
 }
 
 export function liveAuthor(author: Author | undefined, agents: Agent[]): Agent | undefined {
@@ -329,12 +356,14 @@ export async function dispatch(
     else if (await clear(w)) await claim(w, task);
   }
   // A worker between the parts of a task takes no other task.
-  const engaged = new Set([...partHolders(tasks, agents, returnTo).keys(), ...out.assigned.map((a) => agents.find((x) => x.name === a.worker)!.id)]);
-  for (const id of engaged) busy.add(id);
+  // One whose task waits (partSlots) holds no slot.
+  const between = partSlots(tasks, partHolders(tasks, agents, returnTo));
+  const engaged = new Set([...between.engaged, ...out.assigned.map((a) => agents.find((x) => x.name === a.worker)!.id)]);
+  for (const id of [...engaged, ...between.parked]) busy.add(id);
   // The rest go in queue order; a task whose author lives waits for it.
   const rest = queue.filter((t) => !author.get(t.id));
   const waits = rest.length ? await nilAsks(office, agents, out.errors) : new Map<string, string>();
-  for (const worker of freeWorkers(agents, tasks, n, waits, engaged)) {
+  for (const worker of freeWorkers(agents, tasks, n, waits, engaged, between.parked)) {
     if (busy.has(worker.id)) continue;
     if (rest.length === 0) break;
     if (!(await clear(worker))) continue;
@@ -459,6 +488,7 @@ export function status(
 ): Status {
   const ready = readyQueue(tasks, floor);
   const parts = partHolders(tasks, agents, returnTo);
+  const between = partSlots(tasks, parts);
   const back = ready.flatMap((t) => {
     const w = liveAuthor(returnTo(t.id), agents);
     return w ? [[t.id, w.name] as const] : [];
@@ -468,7 +498,7 @@ export function status(
     returnTo: Object.fromEntries(back),
     belowFloor: readyQueue(tasks).length - ready.length,
     holding: holdings(agents, tasks).map((h) => ({ worker: h.worker.name, task: h.task })),
-    freeWorkers: freeWorkers(agents, tasks, n, waits, new Set(parts.keys())).map((w) => w.name),
+    freeWorkers: freeWorkers(agents, tasks, n, waits, between.engaged, between.parked).map((w) => w.name),
     betweenParts: workers(agents).flatMap((w) => (parts.has(w.id) ? [{ worker: w.name, task: parts.get(w.id)! }] : [])),
     waitsOnNil: workers(agents).flatMap((w) => (waits.has(w.id) && !busyWith(tasks, w) ? [{ worker: w.name, ask: waits.get(w.id)! }] : [])),
     heldOutside: workers(agents).flatMap((w) => heldOutside(tasks, w).map((t) => ({ worker: w.name, task: t.id }))),
@@ -595,14 +625,15 @@ export function stallCheck(
   if (!kind) return { state: next, alarm: null };
   const since = next[kind]!.since;
   const parts = partHolders(tasks, agents, returnTo);
-  const free = new Set(freeWorkers(agents, tasks, n, waits, new Set(parts.keys())).map((w) => w.id));
+  const between = partSlots(tasks, parts);
+  const free = new Set(freeWorkers(agents, tasks, n, waits, between.engaged, between.parked).map((w) => w.id));
   const lines = all.map((w) => {
     const held = heldBy(tasks, w).map((t) => `${t.id} [${parseTag(t.title)?.state ?? "untagged"}]`);
     const outside = heldOutside(tasks, w).map((t) => t.id);
     const why = [
       held.length ? `holds ${held.join(", ")}` : "",
       outside.length ? `holds outside the loop ${outside.join(", ")}` : "",
-      parts.has(w.id) ? `between the parts of ${parts.get(w.id)}` : "",
+      parts.has(w.id) ? `between the parts of ${parts.get(w.id)}${between.parked.has(w.id) ? " (it waits; no slot)" : ""}` : "",
       waits.has(w.id) ? `parked on Nil's ask ${waits.get(w.id)}` : "",
       free.has(w.id) ? "free" : "",
     ].filter(Boolean);
@@ -614,7 +645,7 @@ export function stallCheck(
       ? `Loop stall: no worker has been in a turn for ${minutes} minutes while ${ready.length} task(s) are ready.`
       : `Loop stall: for ${minutes} minutes, ${ready.length} task(s) are ready and fewer workers are in a turn than the cap allows (${active} of ${cap}; workers setting ${n}).`,
     `Ready: ${ready.slice(0, 8).map((t) => t.id).join(", ")}${ready.length > 8 ? ", ..." : ""}${floor ? ` (floor ${floor})` : ""}.`,
-    "Workers (a worker parked on Nil, or holding only state-nil tasks, holds no slot):",
+    "Workers (a worker parked on Nil, holding only state-nil tasks, or between the parts of a task that waits, holds no slot):",
     ...lines,
     "One message per episode: the next comes after this stall ends and a new one lasts 30 minutes. GET /api/status on the loop app has the details.",
   ].join("\n");

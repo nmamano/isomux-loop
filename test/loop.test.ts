@@ -371,6 +371,28 @@ describe("back to the packet's author", () => {
     expect(status([w(1), w(2)], [ready], 2, null, by({ [ready.id]: { name: "Isomux Worker 1", part: true } })).betweenParts).toEqual([]);
   });
 
+  // Isomux PM, 2026-12-16: Worker 4 held the 4th slot for days, between
+  // the parts of a task in state "S4 (B) after push", while a P1 went to no one.
+  test("a task between parts that waits frees its slot for a spare worker; one in state ready holds it", async () => {
+    const ws = [1, 2, 3].map((k) => w(k));
+    const busy2 = task({ title: "[go | ready] busy", status: "in_progress", assignee: "Isomux Worker 2" });
+    const ready = task({ title: "[go | ready] p1", priority: "P1" });
+    for (const [state, taker] of [["S4 (B) after push", "Isomux Worker 3"], ["after 1234abcd", "Isomux Worker 3"], ["nil", "Isomux Worker 3"], ["merging", undefined]] as const) {
+      const parts = task({ title: `[go | ${state}] parts`, status: state === "merging" ? "in_progress" : "open" });
+      const returnTo = by({ [parts.id]: { name: "Isomux Worker 1", part: true } });
+      const tasks = [parts, busy2, { ...ready, assignee: undefined, status: "open" as const }];
+      // The enabling condition: Worker 1 is between the parts of the task in both runs.
+      expect(status(ws, tasks, 2, null, returnTo).betweenParts).toEqual([{ worker: "Isomux Worker 1", task: parts.id }]);
+      const res = await dispatch(stubOffice(tasks, ws).office, 2, NOW, null, returnTo);
+      // Worker 1 never takes another task; the P1 goes to the spare Worker 3 only when the part waits.
+      expect([state, res.assigned.map((x) => [x.worker, x.taskId])]).toEqual([state, taker ? [[taker, ready.id]] : []]);
+    }
+    // Ready again: Worker 1 takes its part back, and with it its slot.
+    const parts = task({ title: "[go | ready] parts" });
+    const res = await dispatch(stubOffice([parts, busy2, { ...ready, assignee: undefined, status: "open" }], ws).office, 2, NOW, null, by({ [parts.id]: { name: "Isomux Worker 1", part: true } }));
+    expect(res.assigned.map((x) => [x.worker, x.taskId])).toEqual([["Isomux Worker 1", parts.id]]);
+  });
+
   test("a busy author's task waits for it; no other worker takes it", async () => {
     const held = task({ title: "[go | ready] held", status: "in_progress", assignee: "Isomux Worker 1" });
     const own = task({ title: "[go | ready] own", priority: "P0" });
