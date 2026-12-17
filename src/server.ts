@@ -291,8 +291,10 @@ GET  /api/signoff                 merged items, the merges not pushed yet (unpus
                                   scripts/build-demo.ts.
                                   Not listed: a task
                                   with more than one unpushed merge, one with a Sign-off changes task, or one whose change
-                                  does not apply on origin/main (it edits a line an unpushed merge added): it goes out with
-                                  the normal push. The tick wakes
+                                  does not apply on origin/main (it edits a line an unpushed merge added), or one that changes
+                                  code (not README, docs/, internal-docs/ or site/ text and assets) after an unpushed product
+                                  merge, which it may need: it goes out with the normal push. push.siteWaits (and
+                                  siteWaits in GET /api/status) lists those with the reason. The tick wakes
                                   Main once for each. A later push of push.sha may be a merge of origin/main into it.
 Nil's buttons on the Sign-off tab: approve (optional {"note"}; with a note or comments on any entry it also files a P0
 "[go | ready] Sign-off changes: <title>" task with them, and the item holds the push point back, as a blocker with
@@ -673,7 +675,9 @@ async function loopStatus(): Promise<Record<string, unknown>> {
     error = String(err instanceof Error ? err.message : err);
   }
   const signoffWaiting = signoff.visible().filter((i) => signoffState(i) === "waiting").length;
-  return { paused: pause.paused, pausedSince: pause.since, workers: pause.workers, minPriority: pause.minPriority, batchAsks: pause.batchAsks, lastAskBatch, usage: { last: lastUsage, lowered: usageGuard.lowered, log: usageGuard.log.slice(-10) }, lastDispatch, lastTick, lastClassify, lastNewTasks, board, error, signoffWaiting };
+  // Site merges that wait for the normal push, with why (board task 743c7642).
+  const siteWaits = signoff.pushCheck().siteWaits;
+  return { paused: pause.paused, pausedSince: pause.since, workers: pause.workers, minPriority: pause.minPriority, batchAsks: pause.batchAsks, lastAskBatch, usage: { last: lastUsage, lowered: usageGuard.lowered, log: usageGuard.log.slice(-10) }, lastDispatch, lastTick, lastClassify, lastNewTasks, board, error, signoffWaiting, siteWaits };
 }
 
 // --- backlog -------------------------------------------------------------------

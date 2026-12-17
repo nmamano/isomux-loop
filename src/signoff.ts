@@ -151,6 +151,10 @@ export type PushCheck = {
   // updates on the site *don't* need to wait for product pushes"): Main
   // pushes each alone and reports it with /pushed {"commit","site":taskId}.
   site: { taskId: string; commit: string }[];
+  // Approved site-only merges that wait for the normal push instead, and why
+  // (board task 743c7642: a site code change can need an unpushed product
+  // merge, so its site push fails CI on origin/main).
+  siteWaits: { taskId: string; commit: string; reason: string }[];
 };
 
 // A merge goes out alone only when every path it changes is the site's:
@@ -160,6 +164,13 @@ export type PushCheck = {
 const SITE_PATHS = [/^site\//, /^ui\/demo[-.][^/]*$/, /^scripts\/build-demo\.ts$/, /^README\.md$/, /^docs\//, /^internal-docs\//];
 export function siteOnly(paths: string[] | null): boolean {
   return Boolean(paths && paths.length > 0 && paths.every((p) => SITE_PATHS.some((r) => r.test(p))));
+}
+// Text a build does not read: the README, docs/, internal-docs/, and site/
+// files that are not code. Any other site path (ui/demo-*, scripts/build-demo.ts,
+// site code) is code: it can need a product merge (board task 743c7642).
+const TEXT_PATHS = [/^README\.md$/, /^docs\//, /^internal-docs\//, /^site\/.*\.(html|css|md|txt|svg|png|jpe?g|webp|gif|ico|xml|json|webmanifest|mp4|webm|woff2?)$/i];
+export function textOnly(paths: string[] | null): boolean {
+  return Boolean(paths && paths.length > 0 && paths.every((p) => TEXT_PATHS.some((r) => r.test(p))));
 }
 
 export function signoffState(i: SignoffItem): SignoffState {
@@ -758,10 +769,15 @@ export class SignoffStore {
               : `${b.taskId}, the oldest item, waits for your approve or reject`
         : "nothing new to push";
     else if (goSeq !== undefined && goSeq >= seq) reason = `the push go for ${best!.commit.slice(0, 8)} is sent; it waits for Isomux Main`;
-    const site = this.visible()
-      .filter((i) => this.siteReady(i) && (seq === null || this.itemSeq(i) > seq) && !blockers.some((b) => b.taskId === i.taskId))
-      .map((i) => ({ taskId: i.taskId, commit: i.merged!.commit }));
-    return { ok: reason === "", reason, sha: best ? best.commit : null, seq, approved, tasks, commits, unpushedCommits: distinct(shas), blockers, site };
+    const candidates = this.visible().filter((i) => this.siteReady(i) && (seq === null || this.itemSeq(i) > seq) && !blockers.some((b) => b.taskId === i.taskId));
+    const site: PushCheck["site"] = [];
+    const siteWaits: PushCheck["siteWaits"] = [];
+    for (const i of candidates) {
+      const needs = this.siteNeeds(i);
+      if (needs) siteWaits.push({ taskId: i.taskId, commit: i.merged!.commit, reason: `it changes code and comes after unpushed product merge ${needs}: it goes out with the normal push` });
+      else site.push({ taskId: i.taskId, commit: i.merged!.commit });
+    }
+    return { ok: reason === "", reason, sha: best ? best.commit : null, seq, approved, tasks, commits, unpushedCommits: distinct(shas), blockers, site, siteWaits };
   }
 
   // The items that hold the push point back, oldest first.
@@ -810,6 +826,20 @@ export class SignoffStore {
   // between a rejected merge and its revert.
   private pushable(seq: number, limit: number): boolean {
     return seq < limit && !(this.state.spans ?? []).some((sp) => sp.from <= seq && seq < sp.to);
+  }
+
+  // A site merge that changes code goes alone only when every merge before
+  // it is on origin/main or is site-only too; else the task id of the first
+  // unpushed product merge before it.
+  private siteNeeds(i: SignoffItem): string | null {
+    const paths = this.paths(i.merged!.commit);
+    if (textOnly(paths)) return null;
+    const at = this.itemSeq(i);
+    for (const [id, u] of Object.entries(this.state.unpushed ?? {}).sort((a, b) => a[1].seq - b[1].seq)) {
+      if (id === i.taskId) continue;
+      if (this.partsOf(u).some((p) => p.seq < at && !siteOnly(this.paths(p.commit)))) return id;
+    }
+    return null;
   }
 
   // An approved item Main may push alone: one merge not pushed, no Sign-off

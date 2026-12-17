@@ -1237,4 +1237,41 @@ describe("push gate", () => {
     s.put(item);
     expect(new SignoffStore(dir).get("t1")!.covered).toEqual(["aaaaaaa1", "ccccccc3"]);
   });
+
+  // Board task 743c7642: a demo change needed an unpushed product merge, and its site push failed CI.
+  test("a site merge that changes code waits for the normal push while a product merge before it is unpushed", () => {
+    const paths: Record<string, string[]> = {
+      aaaaaaa1: ["shared/room-skins.ts"],
+      eeeeeee5: ["docs/waits.md"],
+      bbbbbbb2: ["ui/demo-server.ts"],
+      ccccccc3: ["site/index.html", "docs/features.md"],
+      ddddddd4: ["site/main.ts"],
+    };
+    const s = new SignoffStore(tempDir(), Date.now, (x) => x, (x) => paths[x] ?? null);
+    for (const id of ["prod", "hold", "demo", "copy", "sitecode"]) s.put({ ...item, taskId: id });
+    s.merged("prod", { commit: "aaaaaaa1" });
+    // "hold" waits for Nil: the push point stays before the site merges.
+    s.merged("hold", { commit: "eeeeeee5" });
+    s.merged("demo", { commit: "bbbbbbb2" });
+    s.merged("copy", { commit: "ccccccc3" });
+    s.merged("sitecode", { commit: "ddddddd4" });
+    for (const id of ["demo", "copy", "sitecode"]) s.approve(id);
+    const c = s.pushCheck();
+    // Text goes alone; code waits, and says for which merge.
+    expect(c.site.map((x) => x.taskId)).toEqual(["copy"]);
+    expect(c.siteWaits.map((x) => x.taskId)).toEqual(["demo", "sitecode"]);
+    expect(c.siteWaits[0].reason).toContain("prod");
+    // Once the product merge is on origin/main, the code goes alone too.
+    s.pushed({ commit: "aaaaaaa1" });
+    expect(s.pushCheck().site.map((x) => x.taskId)).toEqual(["demo", "copy", "sitecode"]);
+  });
+
+  test("a site merge that changes code goes alone after only site merges", () => {
+    const s = new SignoffStore(tempDir(), Date.now, (x) => x, (x) => (x === "aaaaaaa1" ? ["docs/a.md"] : ["ui/demo-server.ts"]));
+    for (const id of ["doc", "demo"]) s.put({ ...item, taskId: id });
+    s.merged("doc", { commit: "aaaaaaa1" });
+    s.merged("demo", { commit: "bbbbbbb2" });
+    s.approve("demo");
+    expect(s.pushCheck()).toMatchObject({ site: [{ taskId: "demo" }], siteWaits: [] });
+  });
 });
