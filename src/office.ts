@@ -2,7 +2,7 @@
 // token has the reach of the agent that owns the app (Isomux Curator): the
 // task board, the agent list, and a message to any live agent in its room.
 
-import { CURATOR_NAME, OFFICE, ROOM_ID } from "./config";
+import { OFFICE, ROOM_ID } from "./config";
 
 export type Task = {
   id: string;
@@ -62,11 +62,6 @@ export interface Office {
   // app reads the agent's ask log (log:read, from its owner) and confirms
   // each ask the log shows open, since an older ask can lack its events.
   openAsks?(agentId: string): Promise<{ id: string; members: string[] }[]>;
-  // The app's own agent's open asks (the app token acts as the agent that
-  // created the app, Isomux Curator), and a delete of one: the HTTP status,
-  // 0 when the request failed.
-  ownAsks?(): Promise<{ id: string; prompt: string }[]>;
-  deleteOwnAsk?(askId: string): Promise<number>;
 }
 
 export type UsageReading =
@@ -158,22 +153,6 @@ export function httpOffice(token: string, base = OFFICE): Office {
         return { ok: false, status: res.status, ...(err?.error?.killed === true ? { killed: true } : {}) };
       }
       return { ok: true, task: (await res.json()) as Task };
-    },
-    async ownAsks() {
-      const me = (await this.agents()).find((a) => a.name === CURATOR_NAME);
-      if (!me) throw new Error(`${CURATOR_NAME} is not in the office`);
-      const r = await getJson<{ id: string; prompt: string }[] | { asks: { id: string; prompt: string }[] }>(`/api/agents/${encodeURIComponent(me.id)}/asks`);
-      return Array.isArray(r) ? r : r.asks;
-    },
-    async deleteOwnAsk(askId) {
-      try {
-        const me = (await this.agents()).find((a) => a.name === CURATOR_NAME);
-        if (!me) return 0;
-        const res = await fetch(`${base}/api/agents/${encodeURIComponent(me.id)}/asks/${encodeURIComponent(askId)}`, { method: "DELETE", headers: auth });
-        return res.status;
-      } catch {
-        return 0;
-      }
     },
     async message(text, targetAgentId) {
       try {

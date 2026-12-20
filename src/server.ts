@@ -494,8 +494,6 @@ async function runNewTasks(hold = pause.batchAsks, wait = false): Promise<void> 
   }
   if (lastNewTasks.reported.length) console.log(`new tasks reported: ${lastNewTasks.reported.join(", ")}`);
   if (lastNewTasks.changed.length) console.log(`changed tasks reported: ${lastNewTasks.changed.join(", ")}`);
-  if (lastNewTasks.askError) console.error(`new tasks: ${lastNewTasks.askError}; the Curator gets those lines`);
-  if (lastNewTasks.closedAsks?.length) console.log(`curator asks deleted for tasks that stopped waiting: ${lastNewTasks.closedAsks.join(", ")}`);
   if (lastNewTasks.seeded !== undefined) console.log(`new tasks: first run took ${lastNewTasks.seeded} open untagged tasks as reported`);
   if (lastNewTasks.error) console.error(`new tasks: ${lastNewTasks.error}`);
 }

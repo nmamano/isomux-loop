@@ -14,8 +14,6 @@ export const DECIDER = "Nil";
 export const MAIN_NAME = "Isomux Main";
 // Who gets the stall alarm (Nil, 2026-12-05: "you need to build in checks for this").
 export const PM_NAME = "Isomux PM";
-// The agent that created the app: the app token acts as it.
-export const CURATOR_NAME = "Isomux Curator";
 // Main's checkout: a reported merge or revert sha must resolve there.
 export const MAIN_REPO = "/home/nil/nil/isomux";
 // Reads each merged sign-off item and predicts Nil's decision (Nil, 2026-10-21).
