@@ -367,6 +367,9 @@ describe("back to the packet's author", () => {
     expect(res.assigned.find((x) => x.taskId === ready.id)).toEqual({ worker: "Isomux Worker 1", taskId: ready.id, messaged: false, part: true });
     expect(second.calls.filter((c) => c.includes("id-Isomux Worker 1"))).toEqual([]);
     expect(ready.assignee).toBe("Isomux Worker 1");
+    // Someone else took the task while it is open: Worker 1 does not wait for it.
+    const taken = task({ title: "[go | with Isomux Ad-hoc Worker] parts", assignee: "Isomux Ad-hoc Worker" });
+    expect(status([w(1), w(2)], [taken], 2, null, by({ [taken.id]: { name: "Isomux Worker 1", part: true } })).betweenParts).toEqual([]);
     // Holding it again, the worker is no longer between parts.
     expect(status([w(1), w(2)], [ready], 2, null, by({ [ready.id]: { name: "Isomux Worker 1", part: true } })).betweenParts).toEqual([]);
   });
@@ -456,6 +459,18 @@ describe("worker count", () => {
     const res = await dispatch(office, 2, NOW);
     expect(res.assigned.map((x) => [x.worker, x.taskId])).toEqual([["Isomux Worker 3", a.id], ["Isomux Worker 4", b.id]]);
     expect(c.assignee).toBeUndefined();
+  });
+
+  // Isomux PM, 2026-12-23: Worker 1 held a [ready] task and only waited on Nil.
+  test("a worker that holds a task and waits on Nil's ask holds its slot only while it or its reviewer runs", () => {
+    const w = [1, 2, 3].map((k) => agent(`Isomux Worker ${k}`));
+    const held = task({ title: "[go | ready] held", status: "in_progress", assignee: "Isomux Worker 1" });
+    const ask = new Map([[w[0].id, "ask1"]]);
+    const free = (agents: Agent[], waits = ask) => freeWorkers(agents, [held], 1, waits).map((x) => x.name);
+    expect(free(w)).toEqual(["Isomux Worker 2"]);
+    expect(free(w, new Map())).toEqual([]);
+    expect(free([agent("Isomux Worker 1", true), w[1], w[2]])).toEqual([]);
+    expect(free([...w, { ...agent("Isomux Reviewer 1"), backgroundTasks: [{ kind: "command", startedAt: 1 }] }])).toEqual([]);
   });
 
   test("a working worker holds its slot, also above n, also between the parts of a task", () => {

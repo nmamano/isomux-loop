@@ -47,6 +47,23 @@ export class Returns {
   }
 }
 
+// The worker a merged part goes back to: the task's holder at the merge, or
+// its last holder of any name when the hand-off cleared it. Null when that is
+// not a loop worker (Isomux PM, 2026-12-23: Isomux Ad-hoc Worker held
+// 29f0c0b1, and an old hold of Worker 3 took a slot for it). Undefined when
+// the history is unreadable.
+export async function partAuthor(t: Task, office: Pick<Office, "lastAssignee">): Promise<Author | null | undefined> {
+  let last: Author | null;
+  if (t.assignee) last = { name: t.assignee, ...(t.assigneeAgentId ? { agentId: t.assigneeAgentId } : {}) };
+  else
+    try {
+      last = await office.lastAssignee(t.id);
+    } catch {
+      return undefined;
+    }
+  return last && WORKER_NAMES.includes(last.name) ? last : null;
+}
+
 // A packet's author: the worker that holds the task when it posts, else the
 // last worker the task's history names (it may clear the assignee first).
 // Undefined when no worker did (a curator re-post): the old record stays.

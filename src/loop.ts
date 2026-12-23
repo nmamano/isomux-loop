@@ -142,7 +142,9 @@ export function holdings(agents: Agent[], tasks: Task[]): Holding[] {
 // ready), so a spare worker above n takes its slot, up to the workers that
 // exist. A free worker has no task in progress and no open ask for Nil (Nil,
 // 2026-11-08, board task 1158cd7e: a worker that waits on him for one task
-// must not take another of his tasks); lower numbers first.
+// must not take another of his tasks); lower numbers first. A worker that
+// holds a task and has an open ask for Nil holds its slot only while it or
+// its reviewer runs (Isomux PM, 2026-12-23): an ask need not stop the work.
 // waits: worker id -> its oldest open ask for Nil. engaged: workers that
 // work and hold no task on the board (between the parts of a task, or given
 // a task in this dispatch).
@@ -157,7 +159,8 @@ export function freeWorkers(
   parked: Set<string> = new Set(),
 ): Agent[] {
   const all = workers(agents);
-  const working = all.filter((w) => engaged.has(w.id) || (!parked.has(w.id) && works(tasks, w))).length;
+  const onNil = (w: Agent) => waits.has(w.id) && !pairActive(agents, w);
+  const working = all.filter((w) => engaged.has(w.id) || (!parked.has(w.id) && !onNil(w) && works(tasks, w))).length;
   return all
     .filter((w) => !engaged.has(w.id) && !parked.has(w.id) && !busyWith(tasks, w) && !waits.has(w.id))
     .slice(0, Math.max(0, n - working));
@@ -227,7 +230,7 @@ export function partHolders(tasks: Task[], agents: Agent[], returnTo: (taskId: s
   const out = new Map<string, string>();
   for (const t of tasks) {
     const a = returnTo(t.id);
-    if (!a?.part || !inRoom(t) || (t.status !== "open" && t.status !== "in_progress") || (t.status === "in_progress" && t.assignee)) continue;
+    if (!a?.part || !inRoom(t) || (t.status !== "open" && t.status !== "in_progress") || t.assignee) continue;
     const w = liveAuthor(a, agents);
     if (w && !out.has(w.id)) out.set(w.id, t.id);
   }
@@ -599,6 +602,10 @@ export type StallAlarm = { kind: "short" | "idle"; text: string };
 function inTurn(a: Agent | undefined): boolean {
   return Boolean(a && (a.inFlightTurn || a.pendingPrompt || a.backgroundTasks?.length));
 }
+// The worker or its reviewer runs.
+function pairActive(agents: Agent[], w: Agent): boolean {
+  return inTurn(w) || inTurn(agents.find((a) => a.name === w.name.replace("Worker", "Reviewer")));
+}
 
 export function stallCheck(
   agents: Agent[],
@@ -612,7 +619,7 @@ export function stallCheck(
 ): { state: StallState; alarm: StallAlarm | null } {
   const ready = readyQueue(tasks, floor);
   const all = workers(agents);
-  const busy = (w: Agent) => inTurn(w) || inTurn(agents.find((a) => a.name === w.name.replace("Worker", "Reviewer")));
+  const busy = (w: Agent) => pairActive(agents, w);
   const active = all.filter(busy).length;
   const cap = Math.min(n, all.length);
   const next: StallState = {};

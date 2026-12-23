@@ -12,7 +12,7 @@ import { NewTasks, type NewTasksRun } from "./new-tasks";
 import { PauseFlag } from "./pause";
 import { ScoutQueue, scoutText } from "./scout-queue";
 import { fiveHour, UsageGuard, type GuardRun } from "./usage-guard";
-import { type Author, packetAuthor, Returns } from "./returns";
+import { type Author, packetAuthor, partAuthor, Returns } from "./returns";
 import { sendDueReverts, SignoffStore, signoffState, undoDecision, withAudience } from "./signoff";
 import { belowFloor, classify, holdTask, stateViews, type Card, type HoldTask, type StateKey, type StateView } from "./states";
 import { itemState, Store, ValidationError, type TaskSnapshot } from "./store";
@@ -200,7 +200,8 @@ POST /api/settings                {"workers": 1-10, "minPriority": "P0"-"P3" | n
                                   together every 10 minutes (Nil, 2026-11-15), so new asks reach Nil's Inbox in groups; false
                                   sends what waits at once.
                                   workers: N workers work at once, lower numbers first. A worker that only waits on Nil
-                                  (board.waitsOnNil, or tasks in state nil only) holds no slot: a spare worker above N takes it,
+                                  (board.waitsOnNil, tasks in state nil only, or a task and an open ask for him while neither
+                                  the worker nor its reviewer runs) holds no slot: a spare worker above N takes it,
                                   up to the workers that exist. Lowering N takes no task away; a worker above N
                                   keeps its tick while it holds a loop task. minPriority: dispatch takes only ready tasks at that
                                   priority or higher ("P1": P0 and P1); null (the default) takes every priority. GET /api/status
@@ -235,7 +236,8 @@ POST /api/signoff                 worker at hand-off: {"taskId","title","summary
 POST /api/signoff/:taskId/images  raw PNG/JPEG/WebP bytes, ?caption=..., as for packets. For a before/after pair add
                                   ?pair=<short name>&side=before|after (one image per side); a pair shows side by side.
 POST /api/signoff/:taskId/merged  Isomux Main after EVERY merge, item or not: {"commit"}. The sha is what a push go names.
-                                  A task still open after it (merged in parts) goes back to its last worker when it is
+                                  A task still open after it (merged in parts) goes back to its last holder, if that is one
+                                  of the loop's workers, when it is
                                   ready again, with no fresh conversation and no message; that worker takes no other
                                   task meanwhile (status board.betweenParts).
                                   Only merged items show, so an item waits unseen until this call. A task with no code
@@ -935,8 +937,12 @@ async function route(req: Request): Promise<Response> {
         // at the next board read.
         void (async () => {
           const t = await office.task(taskId).catch(() => null);
-          const author = t && t.status !== "done" && t.status !== "obsolete" && (await packetAuthor(t, office));
+          if (!t || t.status === "done" || t.status === "obsolete") return;
+          const author = await partAuthor(t, office);
           if (author) returns.set(taskId, { ...author, part: true });
+          // Held outside the loop's workers: no worker waits for the next part.
+          else if (author === null) returns.drop([taskId]);
+          statusCache = null;
         })().catch((err) => console.error(`part record for ${taskId}: ${err}`));
         // The item is on the Sign-off tab now: the Scout reads it.
         if (out.signoff && signoffState(signoff.get(taskId)!) === "waiting") {

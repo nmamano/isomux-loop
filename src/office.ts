@@ -44,7 +44,7 @@ export interface Office {
   // When the description last changed, from its history; null if none is on record.
   lastEdited(id: string): Promise<number | null>;
   // The last assignee from names that the history records, with its agent id; null if none.
-  lastAssignee(id: string, names: string[]): Promise<{ name: string; agentId?: string } | null>;
+  lastAssignee(id: string, names?: string[]): Promise<{ name: string; agentId?: string } | null>;
   agents(): Promise<Agent[]>;
   patchTask(id: string, body: Record<string, unknown>): Promise<PatchResult>;
   // Without a target the message goes to the app's configured target.
@@ -132,7 +132,10 @@ export function httpOffice(token: string, base = OFFICE): Office {
       type Item = { time: number; taskChanges?: { assignee?: Change; assigneeAgentId?: Change } };
       const h = await getJson<{ items: Item[] }>(`/api/tasks/${encodeURIComponent(id)}/history`);
       const hit = h.items
-        .filter((i) => names.includes(i.taskChanges?.assignee?.new ?? ""))
+        .filter((i) => {
+          const name = i.taskChanges?.assignee?.new;
+          return Boolean(name) && (!names || names.includes(name!));
+        })
         .sort((a, b) => b.time - a.time)[0];
       if (!hit) return null;
       const agentId = hit.taskChanges?.assigneeAgentId?.new;
