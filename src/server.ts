@@ -199,9 +199,10 @@ POST /api/settings                {"workers": 1-10, "minPriority": "P0"-"P3" | n
                                   batchAsks (Nil, 2026-11-01; default true): the Scout and Curator wakes are held and go out
                                   together every 10 minutes (Nil, 2026-11-15), so new asks reach Nil's Inbox in groups; false
                                   sends what waits at once.
-                                  workers: N workers work at once, lower numbers first. A worker that only waits on Nil
-                                  (board.waitsOnNil, tasks in state nil only, or a task and an open ask for him while neither
-                                  the worker nor its reviewer runs) holds no slot: a spare worker above N takes it,
+                                  workers: N workers work at once, lower numbers first. A worker that only waits
+                                  (board.waitsOnNil, only tasks in state "nil" or "after <what>", or a task and an open ask for
+                                  Nil while neither the worker nor its reviewer runs) holds no slot, and the tick skips tasks in
+                                  those states: a spare worker above N takes it,
                                   up to the workers that exist. Lowering N takes no task away; a worker above N
                                   keeps its tick while it holds a loop task. minPriority: dispatch takes only ready tasks at that
                                   priority or higher ("P1": P0 and P1); null (the default) takes every priority. GET /api/status

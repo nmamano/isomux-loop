@@ -136,10 +136,18 @@ export function holdings(agents: Agent[], tasks: Task[]): Holding[] {
   return workers(agents).flatMap((w) => heldBy(tasks, w).map((task) => ({ worker: w, task })));
 }
 
-// n is how many workers work at once. A worker that only waits on Nil (an
-// open ask for him, or tasks in state nil only) holds no slot (Isomux PM,
+// A task whose state waits: for Nil ("nil"), or for a task, a date or an
+// outside step ("after <task id>", "after 12-30", "S4 (B) after push").
+const WAIT_STATE = /^nil$|(^|\s)after\s/i;
+function stateWaits(t: Task | undefined): boolean {
+  return WAIT_STATE.test(parseTag(t?.title ?? "")?.state ?? "");
+}
+
+// n is how many workers work at once. A worker that only waits (an open ask
+// for Nil, or only tasks whose state waits) holds no slot (Isomux PM,
 // 2026-12-05: three parked workers held every slot while four tasks were
-// ready), so a spare worker above n takes its slot, up to the workers that
+// ready; 2026-12-29, board task f0579734: two workers whose tasks waited for
+// a date did, while two P0 tasks were ready), so a spare worker above n takes its slot, up to the workers that
 // exist. A free worker has no task in progress and no open ask for Nil (Nil,
 // 2026-11-08, board task 1158cd7e: a worker that waits on him for one task
 // must not take another of his tasks); lower numbers first. A worker that
@@ -166,10 +174,10 @@ export function freeWorkers(
     .slice(0, Math.max(0, n - working));
 }
 
-// A worker that holds a slot: a task in progress in a state other than nil,
-// or a task held outside the loop's claim.
+// A worker that holds a slot: it holds a task, in the loop's claim or outside
+// it, whose state does not wait.
 function works(tasks: Task[], worker: Agent): boolean {
-  return heldBy(tasks, worker).some((t) => parseTag(t.title)?.state !== "nil") || heldOutside(tasks, worker).length > 0;
+  return [...heldBy(tasks, worker), ...heldOutside(tasks, worker)].some((t) => !stateWaits(t));
 }
 
 // Each worker with an open ask for Nil, by id, with that ask's id.
@@ -237,18 +245,15 @@ export function partHolders(tasks: Task[], agents: Agent[], returnTo: (taskId: s
   return out;
 }
 
-// A task between parts whose state waits ("nil", "after <task id>", "after
-// push", "S4 (B) after push") holds no slot: its worker takes no other task,
+// A task between parts whose state waits (stateWaits) holds no slot: its worker takes no other task,
 // but a spare worker above n takes the slot (Isomux PM, 2026-12-16: Worker 4
 // held a slot for days on a part that waited for a push). Splits
 // partHolders into the workers that hold a slot and the parked ones.
-const PART_WAITS = /^nil$|(^|\s)after\s/i;
 export function partSlots(tasks: Task[], parts: Map<string, string>): { engaged: Set<string>; parked: Set<string> } {
   const engaged = new Set<string>();
   const parked = new Set<string>();
   for (const [worker, id] of parts) {
-    const state = parseTag(tasks.find((t) => t.id === id)?.title ?? "")?.state ?? "";
-    (PART_WAITS.test(state) ? parked : engaged).add(worker);
+    (stateWaits(tasks.find((t) => t.id === id)) ? parked : engaged).add(worker);
   }
   return { engaged, parked };
 }
@@ -436,10 +441,11 @@ export async function tick(office: Office, n: number, push: string | null = null
   const [tasks, agents] = await Promise.all([office.tasks(), office.agents()]);
   for (const w of workers(agents)) {
     const inLoop = WORKER_NAMES.indexOf(w.name) < n;
-    // A task in state nil waits only on Nil's ask: a tick there costs a turn
-    // that only finds the ask still open (board task e76eb0c9, 2026-11-03).
+    // A tick for a task whose state waits costs a turn that only finds it
+    // still waiting (board tasks e76eb0c9, f0579734): Nil's reply, or the
+    // message the worker scheduled for itself, wakes it.
     const held = heldBy(tasks, w).filter(
-      (t) => (inLoop || DISPATCH_CLASSES.includes(parseTag(t.title)?.class ?? "")) && parseTag(t.title)?.state !== "nil",
+      (t) => (inLoop || DISPATCH_CLASSES.includes(parseTag(t.title)?.class ?? "")) && !stateWaits(t),
     );
     if (held.length === 0 || w.inFlightTurn) continue;
     if (await office.message(workerTickText(held[0].id), w.id))
@@ -640,6 +646,7 @@ export function stallCheck(
     const why = [
       held.length ? `holds ${held.join(", ")}` : "",
       outside.length ? `holds outside the loop ${outside.join(", ")}` : "",
+      busyWith(tasks, w) && !works(tasks, w) ? "only waits; no slot" : "",
       parts.has(w.id) ? `between the parts of ${parts.get(w.id)}${between.parked.has(w.id) ? " (it waits; no slot)" : ""}` : "",
       waits.has(w.id) ? `parked on Nil's ask ${waits.get(w.id)}` : "",
       free.has(w.id) ? "free" : "",
@@ -652,7 +659,7 @@ export function stallCheck(
       ? `Loop stall: no worker has been in a turn for ${minutes} minutes while ${ready.length} task(s) are ready.`
       : `Loop stall: for ${minutes} minutes, ${ready.length} task(s) are ready and fewer workers are in a turn than the cap allows (${active} of ${cap}; workers setting ${n}).`,
     `Ready: ${ready.slice(0, 8).map((t) => t.id).join(", ")}${ready.length > 8 ? ", ..." : ""}${floor ? ` (floor ${floor})` : ""}.`,
-    "Workers (a worker parked on Nil, holding only state-nil tasks, or between the parts of a task that waits, holds no slot):",
+    "Workers (a worker parked on Nil, holding only tasks in state nil or \"after ...\", or between the parts of such a task, holds no slot):",
     ...lines,
     "One message per episode: the next comes after this stall ends and a new one lasts 30 minutes. GET /api/status on the loop app has the details.",
   ].join("\n");

@@ -461,6 +461,24 @@ describe("worker count", () => {
     expect(c.assignee).toBeUndefined();
   });
 
+  // Board task f0579734 (Isomux PM, 2026-12-29): two workers whose tasks
+  // waited for a date held slots while two P0 tasks were ready.
+  test("a worker whose tasks all wait (nil, after ...) holds no slot and gets no other task; it holds one again when a task goes on", async () => {
+    const w = [1, 2, 3].map((k) => agent(`Isomux Worker ${k}`));
+    const later = (state: string, over: Partial<Task> = {}) => task({ title: `[design | ${state}] later`, status: "in_progress", assignee: "Isomux Worker 1", ...over });
+    const free = (...held: Task[]) => freeWorkers(w, held, 1).map((x) => x.name);
+    for (const state of ["after 12-30", "after the supplier answers", "S4 after push", "nil"]) expect(free(later(state))).toEqual(["Isomux Worker 2"]);
+    expect(free(later("after 12-30", { status: "open" }))).toEqual(["Isomux Worker 2"]);
+    // Back to ready, or with a second task that does not wait: the slot is its own.
+    expect(free(later("ready"))).toEqual([]);
+    expect(free(later("after 12-30"), later("ready"))).toEqual([]);
+    expect(free(later("aftercare"))).toEqual([]);
+    const next = task({ title: "[go | ready] next", priority: "P0" });
+    const { office, calls } = stubOffice([later("after 12-30"), next], w);
+    expect((await dispatch(office, 1, NOW)).assigned.map((x) => [x.worker, x.taskId])).toEqual([["Isomux Worker 2", next.id]]);
+    expect(calls.some((c) => c.includes(w[0].id))).toBe(false);
+  });
+
   // Isomux PM, 2026-12-23: Worker 1 held a [ready] task and only waited on Nil.
   test("a worker that holds a task and waits on Nil's ask holds its slot only while it or its reviewer runs", () => {
     const w = [1, 2, 3].map((k) => agent(`Isomux Worker ${k}`));
@@ -619,11 +637,12 @@ describe("tick", () => {
     expect(absent.errors).toHaveLength(1);
   });
 
-  test("skips a task that waits on Nil (state nil), and nudges the worker's other task", async () => {
+  test("skips a task that waits (nil, after ...), and nudges the worker's other task", async () => {
+    const waitsOnDate = task({ title: "[design | after 12-30] waits", status: "in_progress", assignee: "Isomux Worker 2", priority: "P0" });
     const waitsOnNil = task({ title: "[go | nil] waits", status: "in_progress", assignee: "Isomux Worker 1" });
     const designNil = task({ title: "[design | nil] waits", status: "in_progress", assignee: "Isomux Worker 2" });
     const other = task({ title: "[go | ready] other", status: "in_progress", assignee: "Isomux Worker 2" });
-    const { office, messages } = stubOffice([waitsOnNil, designNil, other], [agent("Isomux Worker 1"), agent("Isomux Worker 2")]);
+    const { office, messages } = stubOffice([waitsOnNil, waitsOnDate, designNil, other], [agent("Isomux Worker 1"), agent("Isomux Worker 2")]);
     const res = await tick(office, 2);
     expect(res.nudged).toEqual([{ worker: "Isomux Worker 2", taskId: other.id }]);
     expect(messages.map((m) => m.to)).toEqual(["id-Isomux Worker 2"]);
@@ -768,8 +787,9 @@ describe("stall alarm", () => {
     const w = [busyAgent("Isomux Worker 1"), agent("Isomux Worker 2"), agent("Isomux Worker 3")];
     const r = task({ title: "[go | ready] r" });
     const parked = task({ title: "[go | nil] p", status: "in_progress", assignee: "Isomux Worker 3" });
+    const held = task({ title: "[go | ready] h", status: "in_progress", assignee: "Isomux Worker 1" });
     const waits = new Map([[w[1].id, "ask2"]]);
-    const check = (st: object, now: number, tasks = [r, parked]) => stallCheck(w, tasks, 2, null, () => undefined, waits, now, st);
+    const check = (st: object, now: number, tasks = [r, parked, held]) => stallCheck(w, tasks, 2, null, () => undefined, waits, now, st);
     let out = check({}, 0);
     expect([out.alarm, out.state.short?.since, out.state.idle]).toEqual([null, 0, undefined]);
     expect(check(out.state, 29 * MIN).alarm).toBeNull();
@@ -778,7 +798,11 @@ describe("stall alarm", () => {
     // The cause names each worker and what it waits on.
     expect(out.alarm!.text).toContain("Isomux Worker 2");
     expect(out.alarm!.text).toContain("ask2");
-    expect(out.alarm!.text).toContain(`${parked.id} [nil]`);
+    const line = (k: number) => out.alarm!.text.split("\n").find((l) => l.startsWith(`- Isomux Worker ${k}:`));
+    expect(line(3)).toContain(`${parked.id} [nil]`);
+    // A holder that only waits has no slot; one that works has.
+    expect(line(3)).toContain("no slot");
+    expect(line(1)).not.toContain("no slot");
     expect(check(out.state, 90 * MIN).alarm).toBeNull();
     // The episode ends when no task is ready; a new one alarms again.
     out = check(out.state, 91 * MIN, [parked]);
