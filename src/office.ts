@@ -54,6 +54,9 @@ export interface Office {
   // server clears even an agent in a turn, so the caller checks it is idle.
   // status: the HTTP status, 0 when the request failed.
   newConversation(agentId: string): Promise<{ ok: boolean; status: number }>;
+  // The id of the agent's conversation, or of its last one when none is open;
+  // null when it has none.
+  conversationId?(agentId: string): Promise<string | null>;
   // The agent's provider usage windows (GET /api/agents/:id/subscription);
   // agents on one account share them. The app token reaches it with its
   // owner's reach (read live 2026-11-06).
@@ -170,6 +173,10 @@ export function httpOffice(token: string, base = OFFICE): Office {
         console.error(`message_failed ${String(err)}`);
         return false;
       }
+    },
+    async conversationId(agentId) {
+      const r = await getJson<{ currentSessionId: string | null; sessions: { sessionId: string; lastModified: number }[] }>(`/api/agents/${encodeURIComponent(agentId)}/sessions`);
+      return r.currentSessionId ?? [...r.sessions].sort((a, b) => b.lastModified - a.lastModified)[0]?.sessionId ?? null;
     },
     subscription: (agentId) => getJson<UsageReading>(`/api/agents/${encodeURIComponent(agentId)}/subscription`),
     async newConversation(agentId) {

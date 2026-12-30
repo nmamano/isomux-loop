@@ -201,9 +201,11 @@ POST /api/settings                {"workers": 1-10, "minPriority": "P0"-"P3" | n
                                   sends what waits at once.
                                   workers: N workers work at once, lower numbers first. A worker that only waits
                                   (board.waitsOnNil, only tasks in state "nil" or "after <what>", or a task and an open ask for
-                                  Nil while neither the worker nor its reviewer runs) holds no slot, and the tick skips tasks in
-                                  those states: a spare worker above N takes it,
-                                  up to the workers that exist. Lowering N takes no task away; a worker above N
+                                  Nil while neither the worker nor its reviewer runs) holds no slot: a spare worker above N takes it,
+                                  up to the workers that exist. The tick skips tasks in those states. With no free worker left,
+                                  a worker that holds only "after <what>" tasks takes a second task (board.secondTaskWorkers;
+                                  fewest held tasks first) in a new conversation, and a line on each waiting task names the old
+                                  one. "no other task" in the state, or an open ask for Nil, prevents it. Lowering N takes no task away; a worker above N
                                   keeps its tick while it holds a loop task. minPriority: dispatch takes only ready tasks at that
                                   priority or higher ("P1": P0 and P1); null (the default) takes every priority. GET /api/status
                                   gives both; board.belowFloor and board.states.ready.belowFloor count the ready tasks the floor holds back.

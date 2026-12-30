@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ageLine, areasOf, areasOverlap, dispatch, dueIn, freeWorkers, stallCheck, holdings, nilAsks, siteToWake, parseTag, proposalRefusal, pushToWake, readyQueue, staleCards, status, tick, unclassified, unrecommended, wakeText, withdrawLine } from "../src/loop";
+import { ageLine, areasOf, areasOverlap, dispatch, dueIn, freeWorkers, secondTaskWorkers, stallCheck, holdings, nilAsks, siteToWake, parseTag, proposalRefusal, pushToWake, readyQueue, staleCards, status, tick, unclassified, unrecommended, wakeText, withdrawLine } from "../src/loop";
 import type { Agent, Office, PatchResult, Task } from "../src/office";
 import type { Author } from "../src/returns";
 
@@ -44,6 +44,13 @@ function stubOffice(tasks: Task[], agents: Agent[], conflict: string[] = [], edi
         Object.assign(t, { title: body.title, version: t.version + "+" });
         return { ok: true, task: t };
       }
+      if (body.description !== undefined) {
+        calls.push(`note ${id}`);
+        const t = tasks.find((x) => x.id === id)!;
+        if (conflict.includes(id) || body.version !== t.version) return { ok: false, status: 409 };
+        Object.assign(t, { description: body.description, version: t.version + "+" });
+        return { ok: true, task: t };
+      }
       calls.push(`claim ${id} ${String(body.assignee)}`);
       if (conflict.includes(id)) return { ok: false, status: 409 };
       if (killed.includes(id)) return { ok: false, status: 409, killed: true };
@@ -57,6 +64,7 @@ function stubOffice(tasks: Task[], agents: Agent[], conflict: string[] = [], edi
       calls.push(`message ${to}`);
       return true;
     },
+    conversationId: async (id) => `conv-${id}`,
     async newConversation(id) {
       calls.push(`clear ${id}`);
       const status = clearStatus[id] ?? 204;
@@ -509,6 +517,91 @@ describe("worker count", () => {
     const res = await tick(office, 1);
     expect(res.nudged.map((x) => x.worker)).toEqual(["Isomux Worker 1", "Isomux Worker 2"]);
     expect(messages.some((m) => m.to === "id-Isomux Worker 3")).toBe(false);
+  });
+});
+
+// Board task eb0341e2 (Isomux PM, 2026-12-30): every worker held a task, most
+// of them waited, and a ready task went to nobody.
+describe("second task for a worker that only waits", () => {
+  const w = (n: number) => agent(`Isomux Worker ${n}`);
+  const holds = (n: number, state: string, over: Partial<Task> = {}) =>
+    task({ title: `[go | ${state}] held`, status: "in_progress", assignee: `Isomux Worker ${n}`, description: "Notes.", ...over });
+  const second = (agents: Agent[], tasks: Task[], n = 9, waits = new Map<string, string>()) => secondTaskWorkers(agents, tasks, n, waits).map((x) => x.name.at(-1));
+
+  test("with no free worker it gets the task: the waiting task names its conversation first, then the clear, the claim and a message that names both", async () => {
+    const waiting = holds(1, "after 12-31", { description: "Areas: ui/chat\n\nNotes." });
+    const next = task({ title: "[go | ready] next" });
+    const { office, calls, messages } = stubOffice([waiting, next], [w(1)]);
+    const res = await dispatch(office, 2, NOW);
+    expect(res.assigned).toEqual([{ worker: "Isomux Worker 1", taskId: next.id, messaged: true, second: true }]);
+    expect(calls).toEqual([`note ${waiting.id}`, "clear id-Isomux Worker 1", `claim ${next.id} Isomux Worker 1`, "message id-Isomux Worker 1"]);
+    expect(waiting.description).toContain("/api/agents/id-Isomux Worker 1/logs?session=conv-id-Isomux Worker 1");
+    expect(waiting.description!.endsWith("Areas: ui/chat\n\nNotes.")).toBe(true);
+    expect([waiting.assignee, waiting.title]).toEqual(["Isomux Worker 1", "[go | after 12-31] held"]);
+    expect(messages[0].text.split("\n")[0]).toBe(`/isomux-loop-worker ${next.id}`);
+    expect(messages[0].text).toContain(waiting.id);
+    // A third task, with no work on the waiting one between: the line stays as it is.
+    next.title = "[go | after 1-2] next";
+    const before = waiting.description;
+    const third = stubOffice([waiting, next, task({ title: "[go | ready] third" })], [w(1)]);
+    third.office.conversationId = async () => "conv-next";
+    expect((await dispatch(third.office, 2, NOW)).assigned.length).toBe(1);
+    expect(waiting.description).toBe(before);
+    expect(next.description).toContain("session=conv-next");
+  });
+
+  test("no clear and no task without the line on the waiting task", async () => {
+    const make = () => [holds(1, "after 12-31"), task({ title: "[go | ready] next" })];
+    const a = make();
+    const refused = stubOffice(a, [w(1)], [a[0].id]);
+    const unread = stubOffice(make(), [w(1)]);
+    unread.office.conversationId = async () => { throw new Error("GET answered 403"); };
+    for (const s of [refused, unread]) {
+      const res = await dispatch(s.office, 2, NOW);
+      expect([res.assigned, res.errors.length, s.calls.filter((c) => /^(clear|claim|message)/.test(c))]).toEqual([[], 1, []]);
+    }
+  });
+
+  test("free workers go first, then the fewest held tasks, up to n; a task whose areas overlap a waiting one goes to nobody", async () => {
+    const tasks = [holds(1, "after a"), holds(1, "after b"), holds(2, "after c"), holds(3, "ready")];
+    expect(second([w(1), w(2), w(3)], tasks)).toEqual(["2", "1"]);
+    // Worker 3 works, and free Worker 4 takes the next slot.
+    expect(second([w(1), w(2), w(3), w(4)], tasks, 3)).toEqual(["2"]);
+    expect(second([w(1), w(2), w(3), w(4)], tasks, 2)).toEqual([]);
+    const waiting = holds(1, "after a", { description: "Areas: ui/chat" });
+    const { office, calls } = stubOffice([waiting, task({ title: "[go | ready] same code", description: "Areas: ui" })], [w(1)]);
+    expect((await dispatch(office, 2, NOW)).assigned).toEqual([]);
+    expect(calls.some((c) => c.startsWith("clear"))).toBe(false);
+  });
+
+  test("not for a worker that waits on Nil, works, says no, or runs something, or whose reviewer does", () => {
+    const waiting = holds(1, "after 12-31");
+    expect(second([w(1)], [waiting])).toEqual(["1"]);
+    for (const state of ["nil", "ready", "merging", "after 12-31 phone test, no other task"]) {
+      expect(second([w(1)], [holds(1, state)])).toEqual([]);
+      expect(second([w(1)], [waiting, holds(1, state)])).toEqual([]);
+    }
+    expect(second([w(1)], [waiting], 9, new Map([["id-Isomux Worker 1", "ask1"]]))).toEqual([]);
+    expect(second([agent("Isomux Worker 1", true)], [waiting])).toEqual([]);
+    expect(second([w(1), agent("Isomux Reviewer 1", true)], [waiting])).toEqual([]);
+    expect(second([{ ...w(1), backgroundTasks: [{ kind: "command", startedAt: 1 }] }], [waiting])).toEqual([]);
+  });
+
+  test("a task that goes back to its author reaches an author that only waits; a next part comes with no clear", async () => {
+    const own = task({ title: "[go | ready] own" });
+    const a = stubOffice([holds(1, "after 12-31"), own], [w(1), w(2)]);
+    expect((await dispatch(a.office, 2, NOW, null, () => ({ name: "Isomux Worker 1" }))).assigned).toEqual([{ worker: "Isomux Worker 1", taskId: own.id, messaged: true, second: true }]);
+    const part = task({ title: "[go | ready] part" });
+    const b = stubOffice([holds(1, "after 12-31"), part], [w(1), w(2)]);
+    expect((await dispatch(b.office, 2, NOW, null, () => ({ name: "Isomux Worker 1", part: true }))).assigned.map((x) => [x.taskId, x.part])).toEqual([[part.id, true]]);
+    expect(b.calls).toEqual([`claim ${part.id} Isomux Worker 1`]);
+  });
+
+  test("one dispatch gives a worker one second task", async () => {
+    const own = task({ title: "[go | ready] own", priority: "P1" });
+    const { office } = stubOffice([holds(1, "after 12-31"), own, task({ title: "[go | ready] next" })], [w(1)]);
+    const res = await dispatch(office, 3, NOW, null, (id) => (id === own.id ? { name: "Isomux Worker 1" } : undefined));
+    expect(res.assigned.map((x) => x.taskId)).toEqual([own.id]);
   });
 });
 

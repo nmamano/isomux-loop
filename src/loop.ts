@@ -128,8 +128,11 @@ function heldOutside(tasks: Task[], worker: Agent): Task[] {
       (parseTag(t.title)?.state.toLowerCase() === tag || (t.status === "open" && holds(t, worker))),
   );
 }
+function held(tasks: Task[], worker: Agent): Task[] {
+  return [...heldBy(tasks, worker), ...heldOutside(tasks, worker)];
+}
 function busyWith(tasks: Task[], worker: Agent): boolean {
-  return heldBy(tasks, worker).length > 0 || heldOutside(tasks, worker).length > 0;
+  return held(tasks, worker).length > 0;
 }
 
 export function holdings(agents: Agent[], tasks: Task[]): Holding[] {
@@ -166,18 +169,65 @@ export function freeWorkers(
   engaged: Set<string> = new Set(),
   parked: Set<string> = new Set(),
 ): Agent[] {
-  const all = workers(agents);
-  const onNil = (w: Agent) => waits.has(w.id) && !pairActive(agents, w);
-  const working = all.filter((w) => engaged.has(w.id) || (!parked.has(w.id) && !onNil(w) && works(tasks, w))).length;
-  return all
+  return workers(agents)
     .filter((w) => !engaged.has(w.id) && !parked.has(w.id) && !busyWith(tasks, w) && !waits.has(w.id))
-    .slice(0, Math.max(0, n - working));
+    .slice(0, slotsLeft(agents, tasks, n, waits, engaged, parked));
+}
+
+function slotsLeft(agents: Agent[], tasks: Task[], n: number, waits: Map<string, string>, engaged: Set<string>, parked: Set<string>): number {
+  const onNil = (w: Agent) => waits.has(w.id) && !pairActive(agents, w);
+  const working = workers(agents).filter((w) => engaged.has(w.id) || (!parked.has(w.id) && !onNil(w) && works(tasks, w))).length;
+  return Math.max(0, n - working);
+}
+
+// The workers that take a second task when no free worker is left (Isomux PM,
+// 2026-12-30, board task eb0341e2: all ten workers held a task, most of them
+// waited, and a ready task went to nobody): each holds only tasks that wait
+// for a date or an outside step. Fewest held tasks first. The arguments are
+// those of freeWorkers, which goes first.
+export function secondTaskWorkers(
+  agents: Agent[],
+  tasks: Task[],
+  n: number,
+  waits: Map<string, string> = new Map(),
+  engaged: Set<string> = new Set(),
+  parked: Set<string> = new Set(),
+): Agent[] {
+  const left = slotsLeft(agents, tasks, n, waits, engaged, parked) - freeWorkers(agents, tasks, n, waits, engaged, parked).length;
+  return workers(agents)
+    .filter((w) => !engaged.has(w.id) && !parked.has(w.id) && takesSecond(agents, tasks, w, waits))
+    .sort((a, b) => held(tasks, a).length - held(tasks, b).length)
+    .slice(0, Math.max(0, left));
+}
+
+// Every task the worker holds waits, none of them for Nil (Nil, 2026-11-08: a
+// worker that waits on him for one task takes no other), and none says "no
+// other task" in its state (a test at a fixed time, say). Nor does the worker
+// or its reviewer run: a new conversation ends what runs.
+function takesSecond(agents: Agent[], tasks: Task[], w: Agent, waits: Map<string, string>): boolean {
+  const mine = held(tasks, w);
+  return (
+    mine.length > 0 &&
+    !waits.has(w.id) &&
+    !pairActive(agents, w) &&
+    mine.every((t) => stateWaits(t) && !/^nil$|\bno other task\b/i.test(parseTag(t.title)!.state))
+  );
+}
+
+// The line on a waiting task that names the conversation about it, before a
+// new one starts for a second task.
+const NOTE_START = "Loop app, ";
+export function conversationNote(worker: Agent, session: string, now: number): string {
+  return (
+    `${NOTE_START}${new Date(now).toISOString().slice(0, 10)}: ${worker.name} takes another task while this one waits. ` +
+    `The conversation about this task: GET /api/agents/${worker.id}/logs?session=${session}`
+  );
 }
 
 // A worker that holds a slot: it holds a task, in the loop's claim or outside
 // it, whose state does not wait.
 function works(tasks: Task[], worker: Agent): boolean {
-  return [...heldBy(tasks, worker), ...heldOutside(tasks, worker)].some((t) => !stateWaits(t));
+  return held(tasks, worker).some((t) => !stateWaits(t));
 }
 
 // Each worker with an open ask for Nil, by id, with that ask's id.
@@ -202,7 +252,8 @@ export function withState(tasks: Task[], state: string): Task[] {
 }
 
 export type DispatchResult = {
-  assigned: { worker: string; taskId: string; messaged: boolean; part?: true }[];
+  // second: the worker also holds tasks that wait (secondTaskWorkers).
+  assigned: { worker: string; taskId: string; messaged: boolean; part?: true; second?: true }[];
   conflicts: string[];
   // Ready tasks the server refused because their holder is a killed agent.
   killed: string[];
@@ -269,7 +320,8 @@ export function liveAuthor(author: Author | undefined, agents: Agent[]): Agent |
 // dispatch tries it again.
 // returnTo: who wrote the task's design packet. Such a task goes back to its
 // author, also a worker above n, and waits while the author holds another
-// task; only a gone author lets another worker take it (task 8307e0fb).
+// task that does not wait; only a gone author lets another worker take it
+// (task 8307e0fb).
 export async function dispatch(
   office: Office,
   n: number,
@@ -307,7 +359,29 @@ export async function dispatch(
   // the next run sets it to wait.
   const given: Task[] = [];
   const author = new Map(queue.map((t) => [t.id, liveAuthor(returnTo(t.id), agents)]));
-  const busy = new Set(workers(agents).filter((w) => busyWith(tasks, w)).map((w) => w.id));
+  const waits = queue.length ? await nilAsks(office, agents, out.errors) : new Map<string, string>();
+  const second = new Set(workers(agents).filter((w) => takesSecond(agents, tasks, w, waits)).map((w) => w.id));
+  const busy = new Set(workers(agents).filter((w) => busyWith(tasks, w) && !second.has(w.id)).map((w) => w.id));
+
+  // Before a second task: each waiting task names the conversation about it,
+  // so the worker can read it again after the clear. Without that, no clear.
+  async function noteConversation(worker: Agent): Promise<boolean> {
+    try {
+      const session = await office.conversationId!(worker.id);
+      if (!session) return true;
+      for (const { id } of held(tasks, worker)) {
+        const t = await office.task(id);
+        // The line is still on top: nobody worked on the task since.
+        if (t.description?.startsWith(NOTE_START)) continue;
+        const res = await office.patchTask(id, { version: t.version, description: `${conversationNote(worker, session, now)}\n\n${t.description ?? ""}`.trimEnd() });
+        if (!res.ok) throw new Error(`PATCH ${id} answered ${res.status}`);
+      }
+      return true;
+    } catch (err) {
+      out.errors.push(`no second task for ${worker.name}: its conversation is not on its waiting task (${err instanceof Error ? err.message : String(err)})`);
+      return false;
+    }
+  }
 
   // Clears the worker's conversation once per dispatch; true when it is clear.
   const cleared = new Map<string, boolean>();
@@ -316,7 +390,7 @@ export async function dispatch(
     if (done !== undefined) return done;
     let ok = false;
     if (worker.inFlightTurn || worker.pendingPrompt) out.inTurn.push(worker.name);
-    else {
+    else if (!second.has(worker.id) || (await noteConversation(worker))) {
       const res = await office.newConversation(worker.id);
       ok = res.ok;
       if (!ok) out.errors.push(`new conversation for ${worker.name} answered ${res.status}; it gets no task until one succeeds`);
@@ -349,10 +423,13 @@ export async function dispatch(
     }
     // An unreadable history leaves the edit out, not the dispatch.
     const edited = await office.lastEdited(task.id).catch(() => undefined);
-    const text = `/isomux-loop-worker ${task.id}\n${task.title}\n${ageLine(task.createdAt, edited, now)}`;
+    const also = second.has(worker.id) ? { second: true as const } : {};
+    const text =
+      `/isomux-loop-worker ${task.id}\n${task.title}\n${ageLine(task.createdAt, edited, now)}` +
+      (also.second ? `\nYou also hold ${held(tasks, worker).map((t) => t.id).join(", ")}, which waits: see "A second task" in the skill.` : "");
     const messaged = await office.message(text, worker.id);
     if (!messaged) out.errors.push(`message to ${worker.name} about ${task.id} failed; the tick retries it`);
-    out.assigned.push({ worker: worker.name, taskId: task.id, messaged });
+    out.assigned.push({ worker: worker.name, taskId: task.id, messaged, ...also });
     return true;
   }
 
@@ -370,10 +447,11 @@ export async function dispatch(
   for (const id of [...engaged, ...between.parked]) busy.add(id);
   // The rest go in queue order; a task whose author lives waits for it.
   const rest = queue.filter((t) => !author.get(t.id));
-  const waits = rest.length ? await nilAsks(office, agents, out.errors) : new Map<string, string>();
-  for (const worker of freeWorkers(agents, tasks, n, waits, engaged, between.parked)) {
+  const free = freeWorkers(agents, tasks, n, waits, engaged, between.parked);
+  for (const worker of [...free, ...secondTaskWorkers(agents, tasks, n, waits, engaged, between.parked)]) {
     if (busy.has(worker.id)) continue;
-    if (rest.length === 0) break;
+    // Nothing left to give: no clear for nothing.
+    if (!rest.some((t) => !blockerOf(t, given))) break;
     if (!(await clear(worker))) continue;
     while (rest.length > 0) {
       const t = rest.shift()!;
@@ -475,6 +553,8 @@ export type Status = {
   belowFloor: number;
   holding: { worker: string; task: Task }[];
   freeWorkers: string[];
+  // Workers that only wait and take a second task when no free one is left.
+  secondTaskWorkers: string[];
   // Workers without a task that wait on Nil: they take no new task.
   waitsOnNil: { worker: string; ask: string }[];
   // Tasks workers hold outside the loop's claim: they take no new task.
@@ -508,6 +588,7 @@ export function status(
     belowFloor: readyQueue(tasks).length - ready.length,
     holding: holdings(agents, tasks).map((h) => ({ worker: h.worker.name, task: h.task })),
     freeWorkers: freeWorkers(agents, tasks, n, waits, between.engaged, between.parked).map((w) => w.name),
+    secondTaskWorkers: secondTaskWorkers(agents, tasks, n, waits, between.engaged, between.parked).map((w) => w.name),
     betweenParts: workers(agents).flatMap((w) => (parts.has(w.id) ? [{ worker: w.name, task: parts.get(w.id)! }] : [])),
     waitsOnNil: workers(agents).flatMap((w) => (waits.has(w.id) && !busyWith(tasks, w) ? [{ worker: w.name, ask: waits.get(w.id)! }] : [])),
     heldOutside: workers(agents).flatMap((w) => heldOutside(tasks, w).map((t) => ({ worker: w.name, task: t.id }))),
@@ -640,13 +721,14 @@ export function stallCheck(
   const parts = partHolders(tasks, agents, returnTo);
   const between = partSlots(tasks, parts);
   const free = new Set(freeWorkers(agents, tasks, n, waits, between.engaged, between.parked).map((w) => w.id));
+  const second = new Set(secondTaskWorkers(agents, tasks, n, waits, between.engaged, between.parked).map((w) => w.id));
   const lines = all.map((w) => {
     const held = heldBy(tasks, w).map((t) => `${t.id} [${parseTag(t.title)?.state ?? "untagged"}]`);
     const outside = heldOutside(tasks, w).map((t) => t.id);
     const why = [
       held.length ? `holds ${held.join(", ")}` : "",
       outside.length ? `holds outside the loop ${outside.join(", ")}` : "",
-      busyWith(tasks, w) && !works(tasks, w) ? "only waits; no slot" : "",
+      busyWith(tasks, w) && !works(tasks, w) ? `only waits; no slot${second.has(w.id) ? "; can take a second task" : ""}` : "",
       parts.has(w.id) ? `between the parts of ${parts.get(w.id)}${between.parked.has(w.id) ? " (it waits; no slot)" : ""}` : "",
       waits.has(w.id) ? `parked on Nil's ask ${waits.get(w.id)}` : "",
       free.has(w.id) ? "free" : "",
