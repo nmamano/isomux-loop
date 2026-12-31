@@ -61,7 +61,7 @@ describe("release candidate: reverts and leaves", () => {
     expect(() => k.s.left("fix", { commit: k.f })).toThrow("is pushing");
     k.s.pushEnd({ commit: k.x });
     k.s.merged("fix", { commit: k.intoMain(k.f) });
-    expect(() => k.s.left("fix", { commit: k.f })).toThrow("no late fix or revert");
+    expect(() => k.s.left("fix", { commit: k.f })).toThrow("in local main already");
   });
 
   test("a second rejection on the candidate has its own revert", () => {
@@ -551,6 +551,8 @@ describe("release candidate: reverts and leaves", () => {
     const m = k.intoMain(r);
     k.s.reverted("src", { commit: m });
     expect(k.s.pushCheck().ok).toBe(false);
+    // Main has the first copy for good, also when no candidate has it any more.
+    expect(() => k.s.left("src", { commit: r })).toThrow(ValidationError);
     k.s.left("src", { commit: again });
     expect(k.s.pushCheck()).toMatchObject({ ok: true, sha: m });
   });

@@ -735,6 +735,8 @@ export class SignoffStore {
     const commit = commitOf(raw);
     const same = (c?: string) => Boolean(c && sameSha(c, commit));
     if (this.pushingNow() && this.state.pushing!.carries?.includes(taskId)) throw new ValidationError(`Isomux Main is pushing ${taskId} with the candidate now; report it after the push`);
+    // What main has goes out with main, whatever the candidate does.
+    if (this.git.inMain(commit)) throw new ValidationError(`${commit} is in local main already; it cannot leave. Report the merge that brought it there, if you have not`);
     const span = (this.state.spans ?? []).find((sp) => sp.taskId === taskId && sp.to === LATE && sp.late?.some(same));
     if (span) {
       span.late = span.late!.filter((c) => !same(c));
@@ -744,7 +746,7 @@ export class SignoffStore {
       return { left: "revert", ...(span.late.length ? {} : { unreverted: span.of }) };
     }
     // A rejected fix whose revert was reported.
-    const undone = this.git.inMain(commit) ? undefined : (this.state.spans ?? []).find((sp) => sp.taskId === taskId && sp.to === LATE && sp.of?.some(same));
+    const undone = (this.state.spans ?? []).find((sp) => sp.taskId === taskId && sp.to === LATE && sp.of?.some(same));
     if (undone) {
       undone.of = undone.of!.filter((c) => !same(c));
       if (!undone.of.length) this.state.spans = this.state.spans!.filter((sp) => sp !== undone);
