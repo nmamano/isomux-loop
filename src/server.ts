@@ -279,7 +279,8 @@ POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by han
 POST /api/signoff/:taskId/reverted  Isomux Main after a revert, asked for by Nil or not: {"commit"}. The item leaves the list. The
                                   revert request names every merge the item covers (items[].covered), pushed parts too; revert them all.
                                   A revert made on a release candidate is late, as above: report each of its commits, and
-                                  later the merge commit. A revert covers only the merges below it: "removed":false means
+                                  later the merge commit. A revert covers only the merges below it, and in main only
+                                  those git shows as undone, if it shows any: "removed":false means
                                   that the item stays rejected for the others, and items[].covered lists them. Revert those
                                   where they are (in main, or on the candidate) and report that too. Beside a candidate, a
                                   sha that does not revert the merges is refused.

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { REVERT_HOLD_MS } from "../src/config";
 import type { SignoffStore } from "../src/signoff";
 import { ValidationError } from "../src/store";
 import { setup, start, withFix } from "./candidate-repo";
@@ -507,6 +508,36 @@ describe("release candidate: reverts and leaves", () => {
     const p3 = k.undo(p2, c2);
     expect(k.s.reverted("src", { commit: p3 })).toEqual({ removed: true, late: true });
     expect(k.s.pushStart({ commit: a2, as: p3, carries: ["src"], check: true })).toMatchObject({ as: p3 });
+  });
+
+  // Isomux Worker 3's model of the push rules: Main reverts part 2 on its own,
+  // and Nil rejects the item, part 1 on GitHub too, before the report comes.
+  test("a revert of one part that meets a rejection of both: the request for the other part still goes out", () => {
+    const k = setup();
+    k.s.approve("src");
+    k.s.pushStart({ commit: k.x1 });
+    const p2 = k.commit("src-2");
+    k.s.merged("src", { commit: p2 });
+    k.push(k.x1);
+    k.s.pushed({ commit: k.x1 });
+    const r2 = k.undoMain(p2);
+    k.s.recordReject("src", "no");
+    expect(k.s.reverted("src", { commit: r2 })).toEqual({ removed: false });
+    expect(k.s.get("src")).toMatchObject({ covered: [k.x1], decision: { approved: false } });
+    expect(() => k.s.undo("src")).toThrow(ValidationError);
+    k.wait(REVERT_HOLD_MS);
+    const due = k.s.dueReverts();
+    expect(due.map((i) => i.taskId)).toEqual(["src"]);
+    expect(k.s.revertText(due[0])).toContain(`(${k.x1})`);
+    const r1 = k.undoMain(k.x1);
+    expect(k.s.reverted("src", { commit: r1 })).toEqual({ removed: true });
+    expect(k.s.pushCheck()).toMatchObject({ ok: true, sha: r1 });
+  });
+
+  test("without a candidate, a revert of which git confirms nothing counts as Main reports it", () => {
+    const k = setup();
+    k.s.recordReject("src", "no");
+    expect(k.s.reverted("src", { commit: k.commit("by-hand") })).toEqual({ removed: true });
   });
 
   test("git says whether a change is undone", () => {

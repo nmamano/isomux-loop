@@ -55,7 +55,8 @@ export type SignoffItem = {
     at: number;
     edits?: string;
     editsMerged?: number;
-    revert?: { due: number; sent?: number; error?: string };
+    // begun: a part of it is reverted already, so no undo.
+    revert?: { due: number; sent?: number; error?: string; begun?: true };
   } | null;
   reverted: { commit: string; at: number } | null;
   scout?: Scout;
@@ -669,23 +670,27 @@ export class SignoffStore {
 
   // The revert of a rejected item: a span from its first merge to the revert,
   // since a push point between them would ship the merge. It covers only the
-  // merges below the revert (board task 7a6d1659); while others are left, the
-  // item stays rejected for them. Returns whether none is left.
+  // merges below the revert (board task 7a6d1659), and in main only those git
+  // does not see there any more; while others are left, the item stays rejected
+  // for them. Returns whether none is left.
   private revertItem(i: SignoffItem, commit: string, late: boolean): boolean {
     const id = i.taskId;
     const covered = this.coveredCommits(i);
-    const of = covered.filter((c) => this.git.contains(commit, c));
-    const left = covered.filter((c) => !of.includes(c));
+    let of = covered.filter((c) => this.git.contains(commit, c));
     if (!of.length) throw new ValidationError(`${commit} is not on top of a merge that Nil rejected (${covered.join(", ")})`);
     const u = this.state.unpushed?.[id];
     const parts = u ? this.partsOf(u) : [];
+    if (!late) {
+      const gone = of.filter((o) => this.git.undone(commit, o) !== "no");
+      // Beside a candidate, main's sha may be reported by mistake. Else Main's
+      // word counts: a revert made by hand can keep some lines.
+      if (!gone.length && (parts.some((p) => p.late) || (this.state.spans ?? []).some((sp) => sp.taskId === id && sp.to === LATE)))
+        throw new ValidationError(`${commit} does not revert ${of.join(", ")}: report the revert's own commit. For a commit that left the candidate, use /left`);
+      if (gone.length) of = gone;
+    }
+    const left = covered.filter((c) => !of.includes(c));
     const off = late ? parts.find((p) => p.seq === LATE && left.includes(changeOf(p))) : undefined;
     if (off) throw new ValidationError(`the late fix ${changeOf(off)} is not below ${commit}: when it left the candidate, report it with /left first`);
-    // Beside a candidate, main's sha may be reported by mistake.
-    if (!late && (parts.some((p) => p.late) || (this.state.spans ?? []).some((sp) => sp.taskId === id && sp.to === LATE))) {
-      const still = of.find((o) => this.git.undone(commit, o) === "no");
-      if (still) throw new ValidationError(`${commit} does not revert ${still}: report the revert's own commit. For a commit that left the candidate, use /left`);
-    }
     const mine = parts.filter((p) => of.includes(changeOf(p))).map((p) => p.seq);
     const from = left.length ? Math.min(LATE, ...mine) : this.holdSeq(i);
     const part = this.record(null, commit, this.now(), late);
@@ -695,7 +700,8 @@ export class SignoffStore {
     if (!late) this.closeBy(id, commit, () => part.seq);
     if (left.length) {
       i.covered = left;
-      if (i.decision!.revert) i.decision!.revert.sent ??= this.now();
+      // The request for the rest still goes out, if Main has none yet.
+      if (i.decision!.revert) i.decision!.revert.begun = true;
       this.keepParts(i, (p) => !of.includes(changeOf(p)));
       return false;
     }
@@ -943,6 +949,7 @@ export class SignoffStore {
     const st = signoffState(i);
     if (st === "rejected") {
       const r = i.decision!.revert;
+      if (r?.begun) throw new ValidationError("Isomux Main has reverted a part of it already; this rejection cannot be undone");
       if (!r || r.sent || this.sending.has(taskId)) throw new ValidationError("Isomux Main has the revert request already; this rejection cannot be undone");
     } else if (st !== "approved") throw new ValidationError("only an approval or a rejection can be undone");
     else if (this.pushedMerge(i)) throw new ValidationError("this merge is on GitHub already; it cannot be undone");

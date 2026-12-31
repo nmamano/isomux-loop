@@ -12,7 +12,7 @@ import { SignoffStore, signoffState } from "../src/signoff";
 let seed = Number(process.argv[2] ?? 1);
 const end = Date.now() + Number(process.argv[3] ?? 20) * 1000;
 const T = join(tmpdir(), "loop-fuzz-");
-let withRevert = 0, withMain = 0; let runs = 0, pushes = 0, goes = 0, cand = 0, stuck = 0, split = 0;
+let withRevert = 0, withMain = 0; let runs = 0, pushes = 0, goes = 0, cand = 0, stuck = 0, split = 0, race = 0;
 const bad: string[] = [];
 while (Date.now() < end && bad.length < 3) {
   let st = ++seed * 7919;
@@ -167,10 +167,13 @@ while (Date.now() < end && bad.length < 3) {
         }
       } else if (op === 15) {
         // Main takes a task out on its own: Nil rejected nothing.
-        const of = cov(t);
-        if (of.length && !rejected(t) && of.every((c) => contains(main, c) && !contains(origin, c) && !undoneIn(hist(main), c)) && !inF.some((c) => info.get(c)!.task === t) && !bare(t, main).length) {
+        const of = cov(t).filter((c) => !contains(origin, c));
+        if (of.length && !rejected(t) && of.every((c) => contains(main, c) && !undoneIn(hist(main), c)) && !inF.some((c) => info.get(c)!.task === t) && !bare(t, main).length) {
           main = revert(t, of);
           reported.push(main);
+          // Nil can reject the item before the report comes.
+          if (rnd(2)) nil(t, 4);
+          if (rejected(t)) race++;
           say(`main's own revert ${nm(main)}`, () => s.reverted(t, { commit: main }));
         }
       } else {
@@ -203,6 +206,6 @@ while (Date.now() < end && bad.length < 3) {
   rmSync(dir, { recursive: true, force: true });
   runs++;
 }
-console.log(`runs ${runs} candidate pushes ${cand} (with a revert ${withRevert}, split reverts ${split}, X past the start ${withMain}) point pushes ${pushes} pushes of a go ${goes} bad ${bad.length} stuck ${stuck}`);
+console.log(`runs ${runs} candidate pushes ${cand} (with a revert ${withRevert}, split reverts ${split}, own reverts that met a rejection ${race}, X past the start ${withMain}) point pushes ${pushes} pushes of a go ${goes} bad ${bad.length} stuck ${stuck}`);
 for (const b of bad.slice(0, 1)) console.log(b);
 process.exit(bad.length || stuck ? 1 : 0);
