@@ -1,4 +1,5 @@
 import { ANNOUNCE_UNTAGGED, ASK_BATCH_MS, NEW_TASKS_MS, CLASSIFY_MS, MAIN_REPO, CLASSIFY_REMIND_MS, DISPATCH_MS, MAIN_NAME, PM_NAME, ROOM_ID, SCOUT_NAME, STATUS_CACHE_MS, TICK_MS, TRIAGE_QUIET_MS, USAGE_GUARD_OFF_UNTIL, USAGE_MS } from "./config";
+import { candidateGit } from "./candidate-git";
 import { ClosedTimes } from "./closed-times";
 import { type ImageDir } from "./images";
 import { dispatch, dueIn, nilAsks, stallCheck, type StallState, offBoard, parseTag, proposalRefusal, pushToWake, siteToWake, staleCards, status, tick, unclassified, unrecommended, wakeText, type DispatchResult, type Status, type TickResult, withdrawLine } from "./loop";
@@ -67,7 +68,7 @@ function appliesOnOrigin(sha: string): boolean {
   }
   return appliesCache.get(key)!;
 }
-const signoff = new SignoffStore(dataDir, Date.now, resolveSha, mergePaths, appliesOnOrigin, onOrigin);
+const signoff = new SignoffStore(dataDir, Date.now, resolveSha, mergePaths, appliesOnOrigin, onOrigin, candidateGit(MAIN_REPO));
 // Whether origin/main has a merge's change already (board task 5e5af4b7): the
 // change applied to origin/main gives origin/main's own tree. Cached per
 // origin/main sha.
@@ -255,6 +256,11 @@ POST /api/signoff/:taskId/merged  Isomux Main after EVERY merge, item or not: {"
                                   "signoff":"none" clears a merge you reported without it, and keeps its push order.
                                   A new merge of a task whose item Nil approved sends the item back to waiting: he did
                                   not approve that merge.
+                                  A commit that is not in local main is a late fix on a release candidate (the answer has
+                                  "late":true): its item shows for Nil's sign-off now, it is no push point, and it goes out
+                                  only with a push that names the task (push-start "carries"). Report each commit of the fix,
+                                  and later, before or after that push, the merge commit that brings it into local main: an
+                                  approval stays, and after the push it is no new merge ("landed":true).
 POST /api/signoff/:taskId/scout   Isomux Sign-off Scout: {"verdict":"stamp|look|pushback","reason":"one line (max 300)",
                                   "suggestions":{"copy":{"<entry index>":"comment"},"images":{"<image index>":"comment"}}}
                                   (suggestions optional; a before/after pair has one field, so either image's index
@@ -268,10 +274,19 @@ POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by han
                                   the push point back (state "edits") as for one an approval filed.
 POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list. The
                                   revert request names every merge the item covers (items[].covered), pushed parts too; revert them all.
+                                  A revert made on a release candidate is late, as above: report each of its commits, and
+                                  later the merge commit. For a late fix whose commit leaves the candidate (rejected, or
+                                  made again as a new commit), report local main's sha; then report the new commit.
 POST /api/signoff/push-start      Isomux Main's push unit, after its CI and right before git push: {"commit"}. 400 when the
                                   sha is not one Main may push now (Nil undid an approval, say, or a Sign-off changes task
                                   merged after the sha): do not push. Else, until /pushed, /push-end or 10 minutes, no
                                   undo, rejection, new post or approval with changes touches an item the push takes.
+                                  For a release candidate F, {"commit":X,"as":F,"carries":[taskIds]}: the late fixes and
+                                  reverts of those tasks count as part of the push, so they do not hold X back. X may be on
+                                  GitHub already. 400 when a named task has no fix or revert in F, when its fix is not
+                                  signed off (or waits for a Sign-off changes task that is not in the push), or when F has a
+                                  commit on top of X that is not on origin/main and that no named task reported. "check":true
+                                  gives the same answer and starts nothing. scripts/push.sh <X> <F> <task>... sends both.
 POST /api/signoff/push-end        {"commit"}: the push started with push-start did not happen; Nil's buttons work again.
                                   push-end, and a refused push-start, clear a push go for that sha, so push.ok comes back.
 POST /api/signoff/pushed          Isomux Main after every push: {"commit"} (the sha it pushed). Every merge reported up to
@@ -281,6 +296,8 @@ POST /api/signoff/pushed          Isomux Main after every push: {"commit"} (the 
                                   with no Sign-off changes task) and is its task's only unpushed merge. For a site-only merge pushed
                                   alone (push.site): {"commit":"<sha pushed>","site":"<taskId>"}; only its item leaves, the
                                   merges before it stay, and its merge leaves at the push that passes it.
+                                  After a push-start with "carries", send X only: the named fixes and reverts leave too.
+                                  400 while origin/main does not have F (git fetch first).
 GET  /api/signoff                 merged items, the merges not pushed yet (unpushed: taskId, commit, seq, sent = in the last
                                   push go, parts = every unpushed merge of a task merged in parts), pushing (Main's push in
                                   flight, or null), the main sha, and push: the push point (Nil, 2026-10-20). Main is linear, so a
@@ -938,7 +955,8 @@ async function route(req: Request): Promise<Response> {
         // A task merged in parts goes back to the worker that had it (board
         // task d0c8c4a7); a final merge closes the task, and its record leaves
         // at the next board read.
-        void (async () => {
+        // Not for a late fix: its merge into main is still to come.
+        if (!out.late) void (async () => {
           const t = await office.task(taskId).catch(() => null);
           if (!t || t.status === "done" || t.status === "obsolete") return;
           const author = await partAuthor(t, office);

@@ -5,6 +5,7 @@
 // REVERT_HOLD_MS first, so Nil can undo the rejection (Nil, 2026-10-24).
 
 import { join } from "node:path";
+import type { CandidateGit } from "./candidate-git";
 import { PUSH_LOCK_MS, REVERT_HOLD_MS, REVERT_RETRY_MS } from "./config";
 import { checkTaskId, ImageDir, type Image } from "./images";
 import { readJson, writeJson } from "./json-file";
@@ -39,7 +40,8 @@ export type SignoffItem = {
   comments?: Comments;
   postedAt: number;
   // seq: the merge's place in Main's report order (missing on older items).
-  merged: { commit: string; at: number; seq?: number } | null;
+  // late: see Part.
+  merged: { commit: string; at: number; seq?: number; late?: string } | null;
   // edits: the Sign-off changes task an approval with comments filed (Nil,
   // 2026-10-19: approve and request edits are one case, approved with 0 or
   // more edits). editsMerged: when Main reported that task's merge.
@@ -116,14 +118,33 @@ type State = {
   seq?: number;
   // A rejected merge and its revert (Nil, 2026-10-20): a push point between
   // them would ship the merge without its revert.
-  spans?: { from: number; to: number }[];
+  // main: the revert's commit in local main. A revert made on a release
+  // candidate has its commits there in late, and "to" is LATE until local main
+  // has them. of: the merges it reverts.
+  spans?: Span[];
   history?: PastDecision[];
   // Isomux Main's push in flight (pushStart): until it reports the push, or
   // until, an approval it takes cannot be undone (board task 284b8482).
-  pushing?: { commit: string; seq: number; until: number };
+  // as, carries: a push of a release candidate (board task fd2760c8), the
+  // commit that goes out and the tasks it carries on top of the push point.
+  // They stay after until, for a push report that comes late.
+  pushing?: Pushing;
+  // Commits a candidate's push took before Main reported their merge into
+  // local main, by task: that report is no new merge.
+  landed?: Record<string, string[]>;
 };
-type Part = { commit: string; seq: number };
-type Unpushed = { commit: string; at: number; seq: number; first?: number; parts?: Part[]; none?: true; signed?: true; site?: string };
+type Pushing = { commit: string; seq: number; until: number; as?: string; carries?: string[] };
+type Span = { from: number; to: number; taskId?: string; main?: string; late?: string[]; of?: string[] };
+// late: the merge is a fix made on a release candidate, and this is its commit
+// there. Until local main has it, commit is the same and seq is LATE; then
+// commit is the main commit that brought it.
+type Part = { commit: string; seq: number; late?: string };
+type Unpushed = { commit: string; at: number; seq: number; late?: string; first?: number; parts?: Part[]; none?: true; signed?: true; site?: string };
+
+// After every merge in local main: no push point takes it.
+export const LATE = Number.MAX_SAFE_INTEGER;
+// The commit that holds a merge's own change.
+const changeOf = (p: { commit: string; late?: string }): string => p.late ?? p.commit;
 
 export type PushCheck = {
   ok: boolean;
@@ -232,6 +253,7 @@ export class SignoffStore {
     private applies: (sha: string) => boolean = () => true,
     // Whether origin/main has the commit (as of Main's last fetch).
     private onOrigin: (sha: string) => boolean = () => false,
+    private git: CandidateGit = { inMain: () => true, contains: sameSha, brings: () => false, own: () => null },
   ) {
     this.file = join(dataDir, "signoff.json");
     this.state = readJson<State>(this.file, { items: {}, lastSha: null, lastPushGo: null });
@@ -261,23 +283,76 @@ export class SignoffStore {
     this.save();
   }
 
-  private record(taskId: string | null, commit: string, at: number): void {
-    const seq = (this.state.seq = (this.state.seq ?? 0) + 1);
+  // late: the commit is on a release candidate and not in local main, so it is
+  // no push point and has no place in main's order yet. A commit that a
+  // recorded merge brought into main has that merge's place.
+  private record(taskId: string | null, commit: string, at: number, late = false): Part {
+    const host = late ? undefined : this.state.shas!.find((x) => this.git.brings(x.commit, commit));
+    const seq = late ? LATE : (host?.seq ?? (this.state.seq = (this.state.seq ?? 0) + 1));
+    const part: Part = { commit: host?.commit ?? commit, seq, ...(late || host ? { late: commit } : {}) };
+    if (!late && !host) this.settle(commit, seq);
     if (taskId) {
       // An earlier merge of the task that is not pushed stays held with this
       // one, unless Main marked it "none" or its approved item left at a push go.
       const u = this.state.unpushed![taskId];
       const held = u && !u.none && !u.signed;
-      this.state.unpushed![taskId] = { commit, at, seq, ...(held ? { first: u.first ?? u.seq, parts: [...this.partsOf(u), { commit, seq }] } : {}) };
+      this.setParts(taskId, { at }, [...(held ? this.partsOf(u) : []), part]);
     }
-    this.state.shas!.push({ commit, seq });
+    if (!late && !host) this.state.shas!.push({ commit, seq });
+    return part;
+  }
+
+  // Writes a task's unpushed merges, in push order.
+  private setParts(taskId: string, u: Pick<Unpushed, "at" | "none" | "signed" | "site">, parts: Part[]): void {
+    const sorted = [...parts].sort((a, b) => a.seq - b.seq);
+    this.state.unpushed![taskId] = {
+      ...sorted.at(-1)!,
+      at: u.at,
+      ...(sorted.length > 1 ? { first: sorted[0].seq, parts: sorted } : {}),
+      ...(u.none ? { none: u.none } : {}),
+      ...(u.signed ? { signed: u.signed } : {}),
+      ...(u.site ? { site: u.site } : {}),
+    };
+  }
+
+  // Local main has this commit now: the late fixes and reverts it contains
+  // take its place in the push order. An approval stays: it is the same change.
+  private settle(commit: string, seq: number): void {
+    for (const [id, u] of Object.entries(this.state.unpushed ?? {})) {
+      const here = (p: Part) => p.seq === LATE && this.git.contains(commit, p.late!);
+      const parts = this.partsOf(u);
+      const moved = parts.filter(here);
+      if (!moved.length) continue;
+      this.setParts(id, u, parts.map((p) => (moved.includes(p) ? { commit, seq, late: p.late } : p)));
+      const i = this.state.items[id];
+      if (i?.merged && moved.some((p) => p.commit === i.merged!.commit)) i.merged = { commit, at: i.merged.at, seq, late: i.merged.commit };
+    }
+    for (const sp of this.state.spans ?? [])
+      if (sp.to === LATE && sp.late?.length && sp.late.every((c) => this.git.contains(commit, c))) Object.assign(sp, { to: seq, main: commit });
+  }
+
+  // A main commit that adds no merge of its own to the push.
+  private recordMain(commit: string): void {
+    if (this.state.shas!.some((x) => sameSha(x.commit, commit))) return;
+    const at = this.now();
+    this.state.lastSha = { commit, at };
+    this.record(null, commit, at);
+  }
+
+  // Whether a candidate's push took this commit of the task already, or the
+  // commit is the merge that brings it into local main.
+  private hasLanded(taskId: string, commit: string): boolean {
+    return (this.state.landed?.[taskId] ?? []).some((c) => sameSha(c, commit) || this.git.brings(commit, c));
+  }
+  private land(taskId: string, commits: string[]): void {
+    if (commits.length) (this.state.landed ??= {})[taskId] = [...(this.state.landed[taskId] ?? []), ...commits];
   }
 
   // Every unpushed merge of a task, oldest first. An entry stored before parts
   // existed knows only its first merge and its last.
   private partsOf(u: Unpushed): Part[] {
     if (u.parts) return u.parts;
-    const last = { commit: u.commit, seq: u.seq };
+    const last: Part = { commit: u.commit, seq: u.seq, ...(u.late ? { late: u.late } : {}) };
     const first = u.first === undefined ? undefined : (this.state.shas ?? []).find((x) => x.seq === u.first);
     return first && first.seq !== u.seq ? [first, last] : [last];
   }
@@ -369,28 +444,48 @@ export class SignoffStore {
 
   // Main calls this after every merge, with or without an item: the sha is
   // what a push go names.
-  merged(taskId: string, raw: unknown): { signoff: boolean } {
+  // A commit that is not in local main is a late fix on a release candidate
+  // (board task fd2760c8): Nil signs it off like any merge, and it goes out
+  // with a push that names its task. The merge that brings it into local main
+  // is reported too, before or after that push.
+  merged(taskId: string, raw: unknown): { signoff: boolean; late?: true; landed?: true } {
     checkTaskId(taskId);
     const commit = this.resolved(raw);
     const mark = (raw as Record<string, unknown> | null)?.signoff;
     if (mark !== undefined && mark !== "none" && mark !== "item") throw new ValidationError('signoff must be "none" or "item"');
+    if (this.hasLanded(taskId, commit)) {
+      if (this.git.inMain(commit)) this.recordMain(commit);
+      this.save();
+      return { signoff: false, landed: true };
+    }
     const i = this.state.items[taskId];
+    const partsNow = () => (this.state.unpushed?.[taskId] ? this.partsOf(this.state.unpushed[taskId]) : []);
+    // The merge of the candidate, reported for a fix it brings.
+    if (partsNow().some((p) => p.seq === LATE && (sameSha(p.commit, commit) ? this.git.inMain(commit) : this.git.brings(commit, p.late!)))) this.recordMain(commit);
+    // The other order: that merge was reported first, now the fix in it.
+    const brought = partsNow().find((p) => !p.late && this.git.brings(p.commit, commit));
+    if (brought) {
+      this.setParts(taskId, this.state.unpushed![taskId], partsNow().map((p) => (p.commit === brought.commit ? { ...p, late: commit } : p)));
+      if (i?.merged && i.merged.commit === brought.commit) i.merged.late = commit;
+      if (i?.covered) i.covered = i.covered.map((c) => (c === brought.commit ? commit : c));
+    }
     const u = this.state.unpushed?.[taskId];
-    if (u && sameSha(u.commit, commit)) {
+    if (u && (sameSha(u.commit, commit) || this.partsOf(u).some((p) => p.late && (sameSha(p.late, commit) || sameSha(p.commit, commit))))) {
       // The same merge reported again (an item posted after the first
       // report, or the "none" mark): it keeps its place in push order.
       if (mark === "none") u.none = true;
       if (mark === "item") delete u.none;
       if (i && signoffState(i) !== "rejected") {
-        i.merged = { commit: u.commit, at: u.at, seq: u.seq };
+        i.merged = { commit: u.commit, at: u.at, seq: u.seq, ...(u.late ? { late: u.late } : {}) };
         i.covered = this.coveredCommits(i);
       }
       this.save();
-      return { signoff: Boolean(i) };
+      return { signoff: Boolean(i), ...(u.seq === LATE ? { late: true } : {}) };
     }
     const at = this.now();
-    this.state.lastSha = { commit, at };
-    this.record(taskId, commit, at);
+    const late = !this.git.inMain(commit);
+    const part = this.record(taskId, commit, at, late);
+    if (!part.late) this.state.lastSha = { commit, at };
     if (mark === "none") this.state.unpushed![taskId].none = true;
     // A re-merge (after a red CI, say) moves the item to the new commit. A new
     // merge was not part of what Nil approved: an approved item waits for him
@@ -406,33 +501,58 @@ export class SignoffStore {
       }
       // Covered before the move keeps the merge it leaves.
       i.covered = this.coveredCommits(i);
-      i.merged = { commit, at, seq: this.state.seq };
+      i.merged = { ...part, at };
       i.covered = this.coveredCommits(i);
     }
     // This merge may be the Sign-off changes task an approval waits for.
     for (const x of Object.values(this.state.items)) if (x.decision?.edits === taskId && !x.decision.editsMerged) x.decision.editsMerged = at;
     this.save();
-    return { signoff: Boolean(i) };
+    return { signoff: Boolean(i), ...(late ? { late: true } : {}) };
   }
 
-  reverted(taskId: string, raw: unknown): { removed: boolean } {
+  // A revert made on a release candidate is late, as in merged(). One task's
+  // revert may be several commits there: Main reports each.
+  reverted(taskId: string, raw: unknown): { removed: boolean; late?: true; landed?: true } {
     checkTaskId(taskId);
     const commit = this.resolved(raw);
-    this.state.lastSha = { commit, at: this.now() };
+    const late = !this.git.inMain(commit);
+    if (this.hasLanded(taskId, commit)) {
+      if (!late) this.recordMain(commit);
+      this.save();
+      return { removed: false, landed: true };
+    }
+    const span = (this.state.spans ?? []).filter((sp) => sp.taskId === taskId).at(-1);
+    if (span?.to === LATE && !late) {
+      // Local main has the revert now, from the candidate or made again.
+      this.recordMain(commit);
+      if (span.to === LATE) Object.assign(span, { to: this.shaSeq(commit)!, main: commit });
+      this.save();
+      return { removed: false };
+    }
+    if (span && (span.to === LATE || (span.main && (sameSha(span.main, commit) || this.git.brings(span.main, commit))))) {
+      if (!sameSha(span.main ?? "-", commit) && !span.late?.some((c) => sameSha(c, commit))) (span.late ??= []).push(commit);
+      this.save();
+      return { removed: false, ...(late ? { late: true } : {}) };
+    }
+    if (late && (!this.state.items[taskId] || signoffState(this.state.items[taskId]) !== "rejected"))
+      throw new ValidationError(`${commit} is not in local main, and Nil rejected no item of ${taskId}: report a late fix with /merged`);
     // The revert commit goes out with the next push; the task itself left
     // main and goes back to ready.
     const i = this.state.items[taskId];
     const removed = Boolean(i && signoffState(i) === "rejected");
     const from = removed ? this.holdSeq(i!) : null;
-    this.record(null, commit, this.now());
-    if (from !== null) (this.state.spans ??= []).push({ from, to: this.state.seq! });
+    const of = removed ? this.coveredCommits(i!) : [];
+    const part = this.record(null, commit, this.now(), late);
+    if (!part.late) this.state.lastSha = { commit, at: this.now() };
+    if (from !== null)
+      (this.state.spans ??= []).push({ from, to: part.seq, taskId, of, ...(late ? {} : { main: part.commit }), ...(part.late ? { late: [part.late] } : {}) });
     delete this.state.unpushed![taskId];
     if (removed) {
       delete this.state.items[taskId];
       this.images.clear(taskId);
     }
     this.save();
-    return { removed };
+    return { removed, ...(late ? { late: true } : {}) };
   }
 
   visible(): SignoffItem[] {
@@ -633,7 +753,7 @@ export class SignoffStore {
   private coveredCommits(i: SignoffItem): string[] {
     const u = this.state.unpushed?.[i.taskId];
     const out = [...(i.covered ?? [])];
-    for (const c of [...(u ? this.partsOf(u).map((p) => p.commit) : []), ...(i.merged ? [i.merged.commit] : [])])
+    for (const c of [...(u ? this.partsOf(u).map(changeOf) : []), ...(i.merged ? [changeOf(i.merged)] : [])])
       if (!out.some((x) => sameSha(x, c))) out.push(c);
     return out;
   }
@@ -642,14 +762,15 @@ export class SignoffStore {
   // 284b8482, gap lateReport): origin/main has its merge or one of its parts.
   private checkNotOnGitHub(i: SignoffItem, then: string): void {
     const u = this.state.unpushed?.[i.taskId];
-    const commits = [i.merged!.commit, ...(u ? this.partsOf(u).map((p) => p.commit) : [])];
+    const commits = [changeOf(i.merged!), ...(u ? this.partsOf(u).map(changeOf) : [])];
     if (commits.some((c) => this.onOrigin(c))) throw new ValidationError(`this task's merge is on GitHub already; ${then}`);
   }
 
   // While Isomux Main's push is in flight, nothing may change the decision on
   // a merge it takes (board task 284b8482, gap decideDuringPush).
   private checkNotPushing(i: SignoffItem, then: string): void {
-    if (i.merged && !this.pushedMerge(i) && this.pushingNow() && this.holdSeq(i) <= this.state.pushing!.seq)
+    const p = this.pushingNow() ? this.state.pushing! : null;
+    if (i.merged && !this.pushedMerge(i) && p && (this.holdSeq(i) <= p.seq || p.carries?.includes(i.taskId)))
       throw new ValidationError(`Isomux Main is pushing this task's merge to GitHub now; ${then}`);
   }
 
@@ -784,7 +905,8 @@ export class SignoffStore {
   // cap: the seq just past a sha Main pushes, when it is older than the
   // point: a Sign-off changes task merged after the sha holds its item back
   // (board task 284b8482, gap oldPointEdits).
-  private holdBacks(closed: (taskId: string) => boolean, cap = Infinity): PushCheck["blockers"] {
+  // carries: the tasks a release candidate carries on top of that sha.
+  private holdBacks(closed: (taskId: string) => boolean, cap = Infinity, carries: string[] = []): PushCheck["blockers"] {
     const blockers: PushCheck["blockers"] = this.visible()
       // A waiting item whose merge is pushed already holds nothing back.
       .filter((i) => signoffState(i) === "rejected" || (signoffState(i) === "waiting" && !this.pushedMerge(i)))
@@ -810,7 +932,7 @@ export class SignoffStore {
         if (signoffState(i) !== "approved" || !this.state.unpushed?.[i.taskId] || blockers.some((b) => b.taskId === i.taskId)) continue;
         const edits = (holdsOf(i).holds ?? []).find((id) => {
           const u = this.state.unpushed?.[id];
-          return u ? lowest() <= u.seq : !closed(id);
+          return !carries.includes(id) && (u ? u.seq === LATE || lowest() <= u.seq : !closed(id));
         });
         if (edits) {
           blockers.push({ taskId: i.taskId, state: "edits", seq: this.holdSeq(i), edits });
@@ -818,14 +940,15 @@ export class SignoffStore {
         }
       }
     }
-    blockers.sort((a, b) => a.seq - b.seq);
-    return blockers;
+    // A late fix is in no push point, so its item holds none back.
+    return blockers.filter((b) => b.seq !== LATE).sort((a, b) => a.seq - b.seq);
   }
 
   // A sha Main may push: before every item that holds the push back, and not
   // between a rejected merge and its revert.
-  private pushable(seq: number, limit: number): boolean {
-    return seq < limit && !(this.state.spans ?? []).some((sp) => sp.from <= seq && seq < sp.to);
+  // reverted: the spans whose revert a release candidate carries.
+  private pushable(seq: number, limit: number, reverted: Span[] = []): boolean {
+    return seq < limit && !(this.state.spans ?? []).some((sp) => sp.from <= seq && seq < sp.to && !reverted.includes(sp));
   }
 
   // A site merge that changes code goes alone only when every merge before
@@ -851,7 +974,7 @@ export class SignoffStore {
     const u = this.state.unpushed?.[i.taskId];
     return (
       signoffState(i) === "approved" &&
-      Boolean(u && sameSha(u.commit, i.merged!.commit) && u.first === undefined && !u.site && !u.signed) &&
+      Boolean(u && sameSha(u.commit, i.merged!.commit) && u.first === undefined && !u.site && !u.signed && !u.late) &&
       !holdsOf(i).holds &&
       siteOnly(this.paths(i.merged!.commit)) &&
       (!checkApply || this.applies(i.merged!.commit))
@@ -877,7 +1000,8 @@ export class SignoffStore {
   // The merges not pushed yet (the diagram's Push stage), oldest first. sent:
   // the last push go included it, so it waits for Main's push report. parts:
   // a task merged in parts, every unpushed merge of it, oldest first.
-  unpushedList(): { taskId: string; commit: string; at: number; seq: number; sent: boolean; site?: string; parts?: string[] }[] {
+  // late: the commit of a late fix on its release candidate.
+  unpushedList(): { taskId: string; commit: string; at: number; seq: number; sent: boolean; late?: string; site?: string; parts?: string[] }[] {
     const go = this.state.lastPushGo?.commit;
     const same = (a: string) => Boolean(go) && (a.startsWith(go!) || go!.startsWith(a));
     const goSeq = [...(this.state.shas ?? [])].reverse().find((x) => same(x.commit))?.seq;
@@ -885,7 +1009,7 @@ export class SignoffStore {
       .sort((a, b) => a[1].seq - b[1].seq)
       .map(([taskId, u]) => {
         const parts = this.partsOf(u);
-        return { taskId, commit: u.commit, at: u.at, seq: u.seq, sent: goSeq !== undefined && u.seq <= goSeq, ...(u.site ? { site: u.site } : {}), ...(parts.length > 1 ? { parts: parts.map((p) => p.commit) } : {}) };
+        return { taskId, commit: u.commit, at: u.at, seq: u.seq, sent: goSeq !== undefined && u.seq <= goSeq, ...(u.late ? { late: u.late } : {}), ...(u.site ? { site: u.site } : {}), ...(parts.length > 1 ? { parts: parts.map((p) => p.commit) } : {}) };
       });
   }
 
@@ -894,20 +1018,90 @@ export class SignoffStore {
   // the sha is still one Main may push; then an undo of an approval it takes
   // is refused until Main reports the push (pushed), ends it (pushEnd), or
   // PUSH_LOCK_MS passes.
-  pushStart(raw: unknown, closed: (taskId: string) => boolean = () => false): { commit: string; seq: number; until: number } {
+  // With "as" and "carries", the push is a release candidate: see candidate().
+  // "check": true answers the same and starts nothing.
+  pushStart(raw: unknown, closed: (taskId: string) => boolean = () => false): Pushing {
     const commit = commitOf(raw);
-    const hit = [...(this.state.shas ?? [])].reverse().find((x) => sameSha(x.commit, commit));
+    const r = raw as Record<string, unknown>;
+    const names = r.carries === undefined ? null : r.carries;
+    let hit = [...(this.state.shas ?? [])].reverse().find((x) => sameSha(x.commit, commit));
+    // A late fix on a candidate that is on GitHub already: no merge of main's
+    // order goes out with it.
+    const pushedPoint = !hit && names !== null && this.onOrigin(commit);
+    if (pushedPoint) hit = { commit, seq: 0 };
     if (!hit) throw new ValidationError("no merge or revert reported this commit, or it is pushed already; read push.sha again");
-    const blockers = this.holdBacks(closed, hit.seq + 1);
-    if (!this.pushable(hit.seq, blockers.length ? blockers[0].seq : Infinity)) {
+    let more: { as: string; carries: string[] } | null = null;
+    let reverted: Span[] = [];
+    if (names !== null)
+      try {
+        ({ reverted, ...more } = this.candidate(hit, r.as, names, closed));
+      } catch (err) {
+        this.dropPushGo(commit);
+        throw err;
+      }
+    const blockers = pushedPoint ? [] : this.holdBacks(closed, hit.seq + 1, more?.carries);
+    if (!this.pushable(hit.seq, blockers.length ? blockers[0].seq : Infinity, reverted)) {
       this.dropPushGo(commit);
       const b = blockers[0];
       const why = b && b.seq <= hit.seq ? (b.state === "edits" ? `${b.taskId} waits for its Sign-off changes task ${b.edits}` : `${b.taskId} is ${b.state}`) : "it is between a rejected merge and its revert";
       throw new ValidationError(`${commit} is not signed off now (${why}); do not push it`);
     }
-    this.state.pushing = { commit: hit.commit, seq: hit.seq, until: this.now() + PUSH_LOCK_MS };
+    const pushing: Pushing = { commit: hit.commit, seq: hit.seq, until: this.now() + PUSH_LOCK_MS, ...more };
+    if (r.check === true) return pushing;
+    this.state.pushing = pushing;
     this.save();
-    return this.state.pushing;
+    return pushing;
+  }
+
+  // A release candidate (board task fd2760c8): "as" is the push point plus the
+  // fixes and reverts of the tasks in "carries". A name alone lifts no hold:
+  // what Nil approved for the task must be in the candidate, and the candidate
+  // may hold no commit that is not one of them.
+  private candidate(point: { commit: string; seq: number }, rawAs: unknown, rawNames: unknown, closed: (taskId: string) => boolean): { as: string; carries: string[]; reverted: Span[] } {
+    if (!Array.isArray(rawNames) || !rawNames.length || rawNames.length > 50) throw new ValidationError("carries must be an array of 1 to 50 task ids");
+    const carries = [...new Set(rawNames.map((x) => checkTaskId(String(x))))];
+    const as = this.resolved({ commit: rawAs });
+    if (sameSha(as, point.commit) || !this.git.contains(as, point.commit)) throw new ValidationError(`${as} is not a commit on top of ${point.commit}`);
+    const no = (id: string, why: string) => new ValidationError(`${as} cannot carry ${id}: ${why}; do not push it`);
+    const inIt = (c: string) => this.git.contains(as, c);
+    const reverted: Span[] = [];
+    const accounted: string[] = [];
+    for (const id of carries) {
+      const u = this.state.unpushed?.[id];
+      const i = this.state.items[id];
+      const parts = u ? this.partsOf(u).filter((p) => p.seq > point.seq) : [];
+      const fixes = parts.flatMap((p) => p.late ?? []);
+      const allReverts = (this.state.spans ?? []).filter((sp) => sp.taskId === id);
+      const reverts = allReverts.filter((sp) => sp.late?.length && sp.late.every(inIt));
+      if (i && signoffState(i) === "rejected") throw no(id, "Nil rejected it, and no revert is reported");
+      if (!fixes.length && !reverts.length)
+        throw no(
+          id,
+          parts.length || allReverts.length
+            ? "its fix or revert is reported only with a commit that is not in the candidate; report the commit that is"
+            : "no fix or revert is reported for it; report its commit in the candidate",
+        );
+      if (fixes.length) {
+        const missing = fixes.find((c) => !inIt(c));
+        if (missing) throw no(id, `its fix ${missing} is not in the candidate`);
+        if (i?.merged ? signoffState(i) !== "approved" : !u!.none && !u!.signed) throw no(id, i?.merged ? "its sign-off waits for Nil" : 'it has no merged sign-off item and no "signoff":"none"');
+        const open = (holdsOf(i).holds ?? []).find((h) => {
+          const x = this.state.unpushed?.[h];
+          return !carries.includes(h) && (x ? x.seq > point.seq : !closed(h));
+        });
+        if (open) throw no(id, `it waits for its Sign-off changes task ${open}`);
+      }
+      reverted.push(...reverts);
+      accounted.push(...fixes, ...reverts.flatMap((sp) => [...sp.late!, ...(sp.of ?? [])]));
+    }
+    const own = this.git.own(point.commit, as);
+    if (!own) throw new ValidationError(`git cannot list the commits of ${as} on top of ${point.commit}; do not push it`);
+    const extra = own.find((c) => !accounted.some((x) => sameSha(x, c)));
+    if (extra) {
+      const whose = Object.entries(this.state.unpushed ?? {}).find(([, u]) => this.partsOf(u).some((p) => p.late === extra))?.[0];
+      throw new ValidationError(`${as} also has ${extra}, ${whose ? `the fix of ${whose}: name it too` : "which no named task reported"}; do not push it`);
+    }
+    return { as, carries, reverted };
   }
 
   // The push did not happen (git push failed): undo works again.
@@ -954,8 +1148,12 @@ export class SignoffStore {
       this.save();
       return { pushed: [], site: taskId };
     }
+    const p = this.state.pushing;
+    const candidate = p?.as && p.carries && sameSha(p.commit, commit) ? { as: p.as, carries: p.carries } : null;
+    if (candidate && !this.onOrigin(candidate.as))
+      throw new ValidationError(`origin/main does not have ${candidate.as}, the candidate of this push: git fetch and report again, or end the push with /push-end`);
     const same = (a: string) => a.startsWith(commit) || commit.startsWith(a);
-    const hit = [...this.state.shas!].reverse().find((x) => same(x.commit));
+    const hit = [...this.state.shas!].reverse().find((x) => same(x.commit)) ?? (candidate ? { commit, seq: p!.seq } : undefined);
     if (!hit) throw new ValidationError("no merge or revert reported this commit; push the sha of the push go");
     // The approved items it takes leave the list, as at a push go: it is on
     // GitHub, so an undo has nothing left to stop (board task 284b8482).
@@ -976,11 +1174,41 @@ export class SignoffStore {
         delete u.parts;
         if (parts.length > 1) Object.assign(u, { first: parts[0].seq, parts });
       }
+    if (candidate) for (const id of candidate.carries) if (this.takeCarried(id, candidate.as) && !out.includes(id)) out.push(id);
     this.state.shas = this.state.shas!.filter((x) => x.seq > hit.seq);
     delete this.state.pushing;
     this.state.spans = (this.state.spans ?? []).filter((sp) => sp.to > hit.seq);
     this.save();
     return { pushed: out };
+  }
+
+  // The candidate as is on GitHub: the task's fixes and reverts in it leave
+  // every list. A main commit that brought them stays a push point: it is not
+  // on GitHub. Returns whether the task has nothing left to push.
+  private takeCarried(id: string, as: string): boolean {
+    const inIt = (c: string) => this.git.contains(as, c);
+    const gone = (this.state.spans ?? []).filter((sp) => sp.taskId === id && sp.late?.length && sp.late.every(inIt));
+    this.state.spans = (this.state.spans ?? []).filter((sp) => !gone.includes(sp));
+    this.land(id, gone.flatMap((sp) => sp.late!));
+    const u = this.state.unpushed?.[id];
+    if (!u) return true;
+    const parts = this.partsOf(u);
+    const took = parts.filter((p) => p.late && inIt(p.late));
+    const rest = parts.filter((p) => !took.includes(p));
+    this.land(id, took.map((p) => p.late!));
+    const i = this.state.items[id];
+    if (rest.length) {
+      this.setParts(id, u, rest);
+      const last = this.state.unpushed![id];
+      if (i?.merged && !rest.some((p) => p.commit === i.merged!.commit)) i.merged = { commit: last.commit, at: last.at, seq: last.seq, ...(last.late ? { late: last.late } : {}) };
+      return false;
+    }
+    delete this.state.unpushed![id];
+    if (i && signoffState(i) === "approved") {
+      delete this.state.items[id];
+      this.images.clear(id);
+    }
+    return true;
   }
 
   // Merges whose change origin/main has already, for example a P0 fix Main
@@ -999,6 +1227,7 @@ export class SignoffStore {
         ? signoffState(i) === "approved" && sameSha(u.commit, i.merged!.commit) && !holdsOf(i).holds
         : Boolean(u.none || u.signed);
       if (!done || !inOrigin(u.commit)) continue;
+      if (u.late) this.land(id, [u.late]);
       delete this.state.unpushed![id];
       if (i) {
         delete this.state.items[id];
