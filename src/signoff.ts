@@ -738,6 +738,8 @@ export class SignoffStore {
     const span = (this.state.spans ?? []).find((sp) => sp.taskId === taskId && sp.to === LATE && sp.late?.some(same));
     if (span) {
       span.late = span.late!.filter((c) => !same(c));
+      // Main may have all of what is left already.
+      this.closeSpans();
       this.save();
       return { left: "revert", ...(span.late.length ? {} : { unreverted: span.of }) };
     }

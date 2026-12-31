@@ -540,6 +540,21 @@ describe("release candidate: reverts and leaves", () => {
     expect(k.s.reverted("src", { commit: k.commit("by-hand") })).toEqual({ removed: true });
   });
 
+  // Isomux Worker 3's model of the push rules, liveness.
+  test("a rejection ends at once when what main lacks of its revert leaves the candidate", () => {
+    const k = setup();
+    k.s.recordReject("src", "no");
+    const r = k.undo(k.x, k.x1);
+    k.s.reverted("src", { commit: r });
+    const again = k.undo(k.x, k.x1);
+    k.s.reverted("src", { commit: again });
+    const m = k.intoMain(r);
+    k.s.reverted("src", { commit: m });
+    expect(k.s.pushCheck().ok).toBe(false);
+    k.s.left("src", { commit: again });
+    expect(k.s.pushCheck()).toMatchObject({ ok: true, sha: m });
+  });
+
   test("git says whether a change is undone", () => {
     const k = setup();
     const r = k.undo(k.later, k.x);

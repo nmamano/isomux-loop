@@ -187,6 +187,10 @@ while (Date.now() < end && bad.length < 3) {
         } else if (c.ok && rnd(3) === 0 && f.contains(c.sha!, origin)) { log.push(`push go ${nm(c.sha)}`); go = c.sha; s.recordPushGo(go!); }
         else if (c.ok && f.contains(c.sha!, origin)) { log.push(`push point ${nm(c.sha)}`); s.pushStart({ commit: c.sha }); check(c.sha!, "push point"); pushes++; setOrigin(c.sha!); s.pushed({ commit: c.sha }); }
       }
+      // No rejection stays open that could end now.
+      const spans = JSON.stringify((s as any).state.spans);
+      (s as any).closeSpans();
+      if (JSON.stringify((s as any).state.spans) !== spans) bad.push(`seed ${seed} a rejection ends late\n  ${log.join("\n  ")}`);
       const c = s.pushCheck(() => false);
       if (c.sha) check(c.sha, `push.sha ${nm(c.sha)} after`);
     }
