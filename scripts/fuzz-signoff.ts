@@ -12,7 +12,7 @@ import { SignoffStore, signoffState } from "../src/signoff";
 let seed = Number(process.argv[2] ?? 1);
 const end = Date.now() + Number(process.argv[3] ?? 20) * 1000;
 const T = join(tmpdir(), "loop-fuzz-");
-let withRevert = 0, withMain = 0; let runs = 0, pushes = 0, cand = 0, stuck = 0;
+let withRevert = 0, withMain = 0; let runs = 0, pushes = 0, goes = 0, cand = 0, stuck = 0;
 const bad: string[] = [];
 while (Date.now() < end && bad.length < 3) {
   let st = ++seed * 7919;
@@ -73,6 +73,7 @@ while (Date.now() < end && bad.length < 3) {
   const post = (t: string) => { try { s.put({ taskId: t, title: t, copy: [{ where: "a", old: "a", new: "b" }] }); } catch {} };
   const undoneIn = (h: Set<string>, c: string) => [...h].some((r) => info.get(r)?.of?.includes(c));
   let closed = false;
+  let go: string | null = null;
   const check = (tip: string, what: string) => {
     const h = hist(tip), o = hist(origin);
     const fail = (why: string) => bad.push(`seed ${seed} ${what}: ${why}\n  ${log.join("\n  ")}`);
@@ -134,7 +135,7 @@ while (Date.now() < end && bad.length < 3) {
     for (let step = 0; step < 45 && !bad.length; step++) {
       const t = tasks[rnd(3)];
       if (step === turn && !inF.length) { const o = reported.filter((c) => f.contains(c, origin)); X = F = o[rnd(o.length)]; log.push(`X = ${nm(X)}`); }
-      const op = rnd(15);
+      const op = rnd(16);
       if (op < 3) { main = commit(t); reported.push(main); if (rnd(2)) post(t); report(t, main, "main"); }
       else if (op < 5) { const c = on(F, () => commit(t)); F = c; inF.push(c); report(t, c, "late"); }
       else if (op < 8) nil(t, [0, 1, 1, 1, 1, 4, 4, 6][rnd(8)]);
@@ -160,9 +161,24 @@ while (Date.now() < end && bad.length < 3) {
           const r = say(`push X=${nm(X)} F=${nm(F)} ${names}`, () => s.pushStart({ commit: X, as: F, carries: names }));
           if (!r.startsWith("refused")) { check(F, "candidate"); cand++; if (inF.some((c) => info.get(c)!.of)) withRevert++; if (X !== base) withMain++; setOrigin(F); say("pushed", () => s.pushed({ commit: X })); X = F; }
         }
+      } else if (op === 15) {
+        // Main takes a task out on its own: Nil rejected nothing.
+        const of = cov(t);
+        if (of.length && !rejected(t) && of.every((c) => contains(main, c) && !contains(origin, c) && !undoneIn(hist(main), c)) && !inF.some((c) => info.get(c)!.task === t) && !bare(t, main).length) {
+          main = revert(t, of);
+          reported.push(main);
+          say(`main's own revert ${nm(main)}`, () => s.reverted(t, { commit: main }));
+        }
       } else {
         const c = s.pushCheck(() => false);
-        if (c.ok && f.contains(c.sha!, origin)) { log.push(`push point ${nm(c.sha)}`); s.pushStart({ commit: c.sha }); check(c.sha!, "push point"); pushes++; setOrigin(c.sha!); s.pushed({ commit: c.sha }); }
+        // Nil's Push button: Main takes that point at a later step.
+        if (go) {
+          const point = go;
+          go = null;
+          const r = say(`push of the go ${nm(point)}`, () => s.pushStart({ commit: point }));
+          if (!r.startsWith("refused")) { check(point, "push go"); goes++; setOrigin(point); s.pushed({ commit: point }); }
+        } else if (c.ok && rnd(3) === 0 && f.contains(c.sha!, origin)) { log.push(`push go ${nm(c.sha)}`); go = c.sha; s.recordPushGo(go!); }
+        else if (c.ok && f.contains(c.sha!, origin)) { log.push(`push point ${nm(c.sha)}`); s.pushStart({ commit: c.sha }); check(c.sha!, "push point"); pushes++; setOrigin(c.sha!); s.pushed({ commit: c.sha }); }
       }
       const c = s.pushCheck(() => false);
       if (c.sha) check(c.sha, `push.sha ${nm(c.sha)} after`);
@@ -183,6 +199,6 @@ while (Date.now() < end && bad.length < 3) {
   rmSync(dir, { recursive: true, force: true });
   runs++;
 }
-console.log(`runs ${runs} candidate pushes ${cand} (with a revert ${withRevert}, X past the start ${withMain}) point pushes ${pushes} bad ${bad.length} stuck ${stuck}`);
+console.log(`runs ${runs} candidate pushes ${cand} (with a revert ${withRevert}, X past the start ${withMain}) point pushes ${pushes} pushes of a go ${goes} bad ${bad.length} stuck ${stuck}`);
 for (const b of bad.slice(0, 1)) console.log(b);
 process.exit(bad.length || stuck ? 1 : 0);

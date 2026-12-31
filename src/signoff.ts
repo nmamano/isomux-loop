@@ -105,7 +105,8 @@ type State = {
   // not), and every sha Main reported since the last push, in order: a push
   // of one sha takes everything reported up to it (Nil, 2026-10-19).
   // none: Main said the merge has nothing to sign off; signed: its approved
-  // item left at a push go. Without either, a merge waits for its merged item
+  // item left before the push (a site-only merge pushed alone, or data from
+  // when a push go took the items). Without either, a merge waits for its merged item
   // (Isomux PM, 2026-11-01: fail closed). first: the task's earliest merge
   // not pushed and not cleared, when it has more than one; one item covers
   // them all, so it holds the push back from there (Isomux PM, 2026-11-01).
@@ -293,7 +294,7 @@ export class SignoffStore {
     if (!late && !host) this.settle(commit, seq);
     if (taskId) {
       // An earlier merge of the task that is not pushed stays held with this
-      // one, unless Main marked it "none" or its approved item left at a push go.
+      // one, unless Main marked it "none" or its approved item left (signed).
       const u = this.state.unpushed![taskId];
       // A late fix stays in any case: the candidate has its commit.
       const held = u && !u.none && !u.signed;
@@ -635,6 +636,13 @@ export class SignoffStore {
     if (!part.late) this.state.lastSha = { commit, at: this.now() };
     if (from !== null && from < part.seq) (this.state.spans ??= []).push({ from, to: part.seq, taskId, main: part.commit });
     delete this.state.unpushed![taskId];
+    // Nothing of it is left to sign off. As the item of a merge, Nil could
+    // still reject it, and that would wait for a second revert for good.
+    if (i?.merged) {
+      Object.assign(i, holdsOf(i));
+      Object.assign(i, { merged: null, decision: null });
+      delete i.covered;
+    }
     return answer(false);
   }
 
@@ -1171,18 +1179,10 @@ export class SignoffStore {
     );
   }
 
-  // After Main got the message: the approved items up to the push point
-  // leave the list; later ones wait for the next push.
+  // After Main got the message. The approved items stay until Main reports
+  // the push: until it starts, a revert of a Sign-off changes task or an undo
+  // must still hold them back (board task 7a6d1659).
   recordPushGo(sha: string): void {
-    const seq = this.shaSeq(sha) ?? -1;
-    for (const i of this.visible()) {
-      if (signoffState(i) === "approved" && this.itemSeq(i) <= seq) {
-        const u = this.state.unpushed?.[i.taskId];
-        if (u && sameSha(u.commit, i.merged!.commit)) u.signed = true;
-        delete this.state.items[i.taskId];
-        this.images.clear(i.taskId);
-      }
-    }
     this.state.lastPushGo = { commit: sha, at: this.now() };
     this.save();
   }
@@ -1357,7 +1357,7 @@ export class SignoffStore {
     const same = (a: string) => a.startsWith(commit) || commit.startsWith(a);
     const hit = [...this.state.shas!].reverse().find((x) => same(x.commit)) ?? (candidate ? { commit, seq: p!.seq } : undefined);
     if (!hit) throw new ValidationError("no merge or revert reported this commit; push the sha of the push go");
-    // The approved items it takes leave the list, as at a push go: it is on
+    // The approved items it takes leave the list: it is on
     // GitHub, so an undo has nothing left to stop (board task 284b8482).
     for (const i of this.visible())
       if (signoffState(i) === "approved" && this.itemSeq(i) <= hit.seq) {

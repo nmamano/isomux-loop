@@ -276,7 +276,7 @@ GET  /api/signoff/history?limit=  Nil's sign-off decisions, newest first (max 30
                                   decision leaves it. GET /api/signoff items also carry "scout".
 POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by hand for an approved item. The item then holds
                                   the push point back (state "edits") as for one an approval filed.
-POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list. The
+POST /api/signoff/:taskId/reverted  Isomux Main after a revert, asked for by Nil or not: {"commit"}. The item leaves the list. The
                                   revert request names every merge the item covers (items[].covered), pushed parts too; revert them all.
                                   A revert made on a release candidate is late, as above: report each of its commits, and
                                   later the merge commit. A revert covers only the merges below it: "removed":false means
@@ -337,7 +337,7 @@ state "edits", until that task is closed unmerged, or merged and inside the push
 it; a new item for the task, a re-merge or an undo keeps that hold, so the next approval waits for it too. Dispatch
 holds these tasks until none has come for 5 minutes, 15 at most, and gives one worker up to 8 of them in one message);
 reject (a note, plus any comments; refused once origin/main has the merge; the app messages Main "/isomux-main revert ..." a minute later, and the item's
-"revertIn" counts down to it); undo (an approval until the push go, Main's push, or origin/main has the merge, a rejection until Main gets the revert request;
+"revertIn" counts down to it); undo (an approval until Main's push starts or origin/main has the merge, also after a push go, a rejection until Main gets the revert request;
 an unstarted Sign-off changes task the approval filed is closed as obsolete, a started one stays and "edits" says
 why); and "Push" on the Push tab
 (messages Main "/isomux-main push go ..."). Comments are saved as Nil types

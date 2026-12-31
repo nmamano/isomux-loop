@@ -190,8 +190,8 @@ describe("sign-off", () => {
       ["t2", false, "wrong tone", undefined, null],
       ["t1", true, "", "fix1aaaa", "stamp"],
     ]);
-    // The history outlives the item: a push go removes approved items.
-    s.recordPushGo("aaaaaaa1");
+    // The history outlives the item: a push removes approved items.
+    s.pushed({ commit: "aaaaaaa1" });
     expect([s.get("t1"), s.history().length]).toEqual([undefined, 2]);
   });
 
@@ -306,13 +306,14 @@ describe("sign-off", () => {
     expect(s.pushCheck().ok).toBe(false);
   });
 
-  test("an approved item that left at a push go still counts as signed off until the push", () => {
-    const s = new SignoffStore(tempDir());
-    s.put(item);
-    s.merged("t1", { commit: "aaaaaaa1" });
-    s.approve("t1");
-    s.recordPushGo("aaaaaaa1");
-    expect(s.get("t1")).toBeUndefined();
+  test("data from when a push go took the approved items: their merges still count as signed off", () => {
+    const dir = tempDir();
+    new SignoffStore(dir).merged("t1", { commit: "aaaaaaa1" });
+    const file = join(dir, "signoff.json");
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    data.unpushed.t1.signed = true;
+    writeFileSync(file, JSON.stringify(data));
+    const s = new SignoffStore(dir);
     s.merged("later", { commit: "bbbbbbb2", signoff: "none" });
     expect(s.pushCheck()).toMatchObject({ sha: "bbbbbbb2", blockers: [] });
   });
@@ -333,12 +334,13 @@ describe("sign-off", () => {
     expect(s.pushCheck().sha).toBe("bbbbbbb2");
     expect(s.pushCheck().blockers.map((b) => b.taskId)).toEqual(["t2"]);
     s.recordPushGo("bbbbbbb2");
-    // Only the approvals up to the push point leave; t4 waits behind t2.
-    expect(s.visible().map((i) => i.taskId)).toEqual(["t2", "t4"]);
+    // t4 waits behind t2, and the go is not sent twice.
     expect(s.pushCheck()).toMatchObject({ ok: false, sha: "bbbbbbb2" });
     s.approve("t2");
-    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "ddddddd4", approved: ["t2", "t4"] });
+    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "ddddddd4", approved: ["t1", "t2", "t4"] });
+    // Only the approvals the push took leave.
     s.pushed({ commit: "bbbbbbb2" });
+    expect(s.visible().map((i) => i.taskId)).toEqual(["t2", "t4"]);
     expect(s.pushCheck().tasks).toEqual(["t2", "t4"]);
   });
 
@@ -907,8 +909,20 @@ describe("sign-off", () => {
     expect(s.pushCheck()).toMatchObject({ ok: false, sha: null });
     expect(s.pushCheck().reason).toContain("ed1");
     expect(s.pushCheck((id) => id === "ed1")).toMatchObject({ ok: true, reason: "", sha: "aaaaaaa1", approved: ["t1"] });
+  });
+
+  test("a push go is no push: an undo after it stops the push", () => {
+    const s = new SignoffStore(tempDir());
+    s.put(item);
+    s.merged("t1", { commit: "aaaaaaa1" });
+    s.approve("t1");
     s.recordPushGo("aaaaaaa1");
-    expect(s.visible()).toEqual([]);
+    s.undo("t1");
+    expect(() => s.pushStart({ commit: "aaaaaaa1" })).toThrow(ValidationError);
+    s.approve("t1");
+    expect(s.pushCheck()).toMatchObject({ ok: true, sha: "aaaaaaa1" });
+    s.pushStart({ commit: "aaaaaaa1" });
+    expect(() => s.undo("t1")).toThrow(ValidationError);
   });
 
   test("approve with a note: it files a Sign-off changes task with the note word for word, and the history keeps it", () => {

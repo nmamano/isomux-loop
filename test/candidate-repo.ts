@@ -1,24 +1,16 @@
-import { afterAll, setDefaultTimeout } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { setDefaultTimeout } from "bun:test";
+import { cpSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { candidateGit } from "../src/candidate-git";
 import { SignoffStore } from "../src/signoff";
-import { tempDir } from "./tmp";
+import { runDir, tempDir } from "./tmp";
 
 // Board task fd2760c8, on a real repository: local main holds x1 (task src),
 // x (the candidate X, task other) and later (task next, after X). A late fix
 // is a commit on X.
 // Many git processes: slow on a busy machine.
 setDefaultTimeout(30_000);
-const roots: string[] = [];
-afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
 
-function scratch(): string {
-  const dir = mkdtempSync(join(tmpdir(), "loop-candidate-"));
-  roots.push(dir);
-  return dir;
-}
 function tools(repo: string) {
   const git = (...args: string[]) => {
     const r = Bun.spawnSync(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]);
@@ -34,7 +26,7 @@ function tools(repo: string) {
   return { git, commit };
 }
 // The same start for every test, made once.
-const start0 = scratch();
+const start0 = runDir();
 const [base, x1, x, later] = (() => {
   const { git, commit } = tools(start0);
   git("init", "-q", "-b", "main");
@@ -42,7 +34,7 @@ const [base, x1, x, later] = (() => {
 })();
 
 export function setup(paths: string[] | null = null) {
-  const repo = scratch();
+  const repo = tempDir();
   cpSync(start0, repo, { recursive: true });
   const { git, commit } = tools(repo);
   // A commit on top of another, off main.

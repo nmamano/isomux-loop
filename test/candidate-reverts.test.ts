@@ -409,6 +409,21 @@ describe("release candidate: reverts and leaves", () => {
     expect(start(j, r, ["src"])).toMatchObject({ as: r });
   });
 
+  // Isomux Worker 3's model of the push rules, gap buttonDropsHold.
+  test("a revert of the Sign-off changes task after a push go holds the approved item back", () => {
+    const k = setup();
+    k.s.approve("src", "fix", "change it");
+    const f = k.commit("fix");
+    k.post("fix");
+    k.s.merged("fix", { commit: f });
+    k.s.approve("fix");
+    expect(k.s.pushCheck()).toMatchObject({ ok: true, sha: f });
+    k.s.recordPushGo(f);
+    k.s.reverted("fix", { commit: k.undoMain(f) });
+    expect(() => k.s.pushStart({ commit: f })).toThrow(ValidationError);
+    expect(k.s.pushCheck()).toMatchObject({ ok: false, sha: null, blockers: [{ taskId: "src", state: "edits", edits: "fix" }] });
+  });
+
   test("a revert Nil did not ask for: no push point has the merge without it", () => {
     const k = setup();
     const r = k.undoMain(k.x1);
@@ -417,6 +432,20 @@ describe("release candidate: reverts and leaves", () => {
     expect(k.s.pushCheck().sha).toBeNull();
     k.s.approve("next");
     expect(k.s.pushCheck()).toMatchObject({ ok: true, sha: r });
+  });
+
+  test("a revert Nil did not ask for leaves nothing to decide; the task's next merge waits for him, and for its Sign-off changes task", () => {
+    const k = setup();
+    k.s.approve("src", "fix", "change it");
+    k.s.reverted("src", { commit: k.undoMain(k.x1) });
+    expect(k.s.visible().map((i) => i.taskId)).toEqual(["other", "next"]);
+    expect(() => k.s.checkReject("src", { note: "no" })).toThrow(ValidationError);
+    const again = k.commit("src-again");
+    k.s.merged("src", { commit: again });
+    expect(k.s.get("src")).toMatchObject({ decision: null, covered: [again] });
+    expect(k.s.pushCheck().blockers).toMatchObject([{ taskId: "src", state: "waiting" }]);
+    k.s.approve("src");
+    expect(k.s.pushCheck().blockers).toMatchObject([{ taskId: "src", state: "edits", edits: "fix" }]);
   });
 
   test("git says whether a change is undone", () => {

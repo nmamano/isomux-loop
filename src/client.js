@@ -161,7 +161,7 @@ const HELP = {
   comment: "Optional. A note (\"shorter\"), or the exact new text in quotes. Saved as you type. Comments can ask for any change, not only copy: Approve turns them into a Sign-off changes task, and the push waits for it; Reject adds them to its note.",
   editsFiled: "Approved, and your comments became a Sign-off changes task. This commit does not go out until that task is merged or closed; the changes come as their own commit.",
   rejectNote: "Sent with either button, and kept on this device until you send it. With Approve it goes in the Sign-off changes task, word for word. With Reject it says why and what to do instead; the worker reads it when the task comes back. Reject needs one.",
-  undoApprove: "Undo the approval: the item goes back to Sign-off with your note. Possible until you press Push. A Sign-off changes task it filed is closed as obsolete if no worker has started it; else it stays open.",
+  undoApprove: "Undo the approval: the item goes back to Sign-off with your note. Possible until Isomux Main starts the push. A Sign-off changes task it filed is closed as obsolete if no worker has started it; else it stays open.",
   undoReject: "Undo the rejection: the item goes back to Sign-off with your note. Possible until Isomux Main gets the revert request.",
   rejectHeld: "Rejected. Isomux Main gets the revert request when the countdown ends; until then Undo takes the rejection back.",
   push: "Push up to: tells Isomux Main to push main up to the push point, which sends every task under Goes out. Enabled when the push point is ahead of the last push go.",
@@ -1642,12 +1642,12 @@ function editsOf(it) {
 }
 function pushCard({ t, u, it }, waitsFor) {
   const approved = it && it.state === "approved";
-  const status = approved
+  const status = u && u.sent && !u.site ? "<span" + tip("sentPush") + ">Push sent, waiting for Isomux Main</span>"
+    : approved
     ? editsOf(it)
       ? '<span class="ok"' + tip("editsFiled") + ">Approved, changes filed: task " + idLink(editsOf(it)) + "</span>"
       : '<span class="ok"' + tip("approvedSign") + ">Approved</span>"
     : u && u.site ? "<span" + tip("sitePushed") + ">Site change pushed alone as <code>" + esc(u.site.slice(0, 10)) + "</code></span>"
-    : u && u.sent ? "<span" + tip("sentPush") + ">Push sent, waiting for Isomux Main</span>"
     : "<span" + tip("nothingToSign") + ">Nothing to sign off</span>";
   const wait = waitsFor ? ' <span class="warn"' + tip("waitsFor") + ">waits for " + idLink(waitsFor) + "</span>" : "";
   return cardOpen(t.id, "signoff-card") + '<div class="sotitle">' + esc(t.title) + "</div>" +
