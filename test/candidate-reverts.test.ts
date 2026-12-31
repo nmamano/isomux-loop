@@ -448,6 +448,67 @@ describe("release candidate: reverts and leaves", () => {
     expect(k.s.pushCheck().blockers).toMatchObject([{ taskId: "src", state: "edits", edits: "fix" }]);
   });
 
+  // Isomux Reviewer 3's cases on the push model: src is rejected, its revert
+  // left the candidate, and it is made again and rejected again.
+  function rejectedTwice() {
+    const k = setup();
+    k.s.recordReject("src", "no");
+    const r = k.undo(k.x, k.x1);
+    k.s.reverted("src", { commit: r });
+    const c2 = k.commit("src-again");
+    k.post("src");
+    k.s.merged("src", { commit: c2 });
+    k.s.left("src", { commit: r });
+    k.s.recordReject("src", "no");
+    return { ...k, c2, go: (as: string) => k.s.pushStart({ commit: c2, as, carries: ["src"], check: true }) };
+  }
+
+  test("two rejections of a task on the candidate: a revert of the first leaves the second, and both together go out", () => {
+    const k = rejectedTwice();
+    const r1 = k.undo(k.c2, k.x1);
+    expect(k.s.reverted("src", { commit: r1 })).toEqual({ removed: false, late: true });
+    expect(k.s.get("src")).toMatchObject({ covered: [k.c2], decision: { approved: false } });
+    expect(() => k.go(r1)).toThrow(ValidationError);
+    const r2 = k.undo(r1, k.c2);
+    expect(k.s.reverted("src", { commit: r2 })).toEqual({ removed: true, late: true });
+    expect(k.go(r2)).toMatchObject({ as: r2 });
+    const m = k.intoMain(r2);
+    k.s.reverted("src", { commit: m });
+    expect(k.s.pushCheck()).toMatchObject({ ok: true, sha: m });
+  });
+
+  test("two rejections of a task: one commit on the candidate can revert both, and in main each can have its own", () => {
+    const k = rejectedTwice();
+    const r = k.undo(k.c2, k.c2, k.x1);
+    expect(k.s.reverted("src", { commit: r })).toEqual({ removed: true, late: true });
+    expect(k.go(r)).toMatchObject({ as: r });
+    const m = rejectedTwice();
+    const r1 = m.undoMain(m.x1);
+    expect(m.s.reverted("src", { commit: r1 })).toEqual({ removed: false });
+    expect(m.s.pushCheck()).toMatchObject({ ok: false, blockers: [{ taskId: "src", state: "rejected" }] });
+    const r2 = m.undoMain(m.c2);
+    expect(m.s.reverted("src", { commit: r2 })).toEqual({ removed: true });
+    expect(m.s.pushCheck()).toMatchObject({ ok: true, sha: r2 });
+  });
+
+  test("a revert in two commits that began before a second rejection: its last commit goes to the first", () => {
+    const k = setup();
+    const a2 = k.commit("src-2");
+    k.s.merged("src", { commit: a2 });
+    k.s.recordReject("src", "no");
+    const p1 = k.undo(a2, a2);
+    k.s.reverted("src", { commit: p1 });
+    const c2 = k.on(p1, "src-again");
+    k.post("src");
+    k.s.merged("src", { commit: c2 });
+    k.s.recordReject("src", "no");
+    const p2 = k.undo(c2, k.x1);
+    expect(k.s.reverted("src", { commit: p2 })).toEqual({ removed: false, late: true });
+    const p3 = k.undo(p2, c2);
+    expect(k.s.reverted("src", { commit: p3 })).toEqual({ removed: true, late: true });
+    expect(k.s.pushStart({ commit: a2, as: p3, carries: ["src"], check: true })).toMatchObject({ as: p3 });
+  });
+
   test("git says whether a change is undone", () => {
     const k = setup();
     const r = k.undo(k.later, k.x);

@@ -12,7 +12,7 @@ import { SignoffStore, signoffState } from "../src/signoff";
 let seed = Number(process.argv[2] ?? 1);
 const end = Date.now() + Number(process.argv[3] ?? 20) * 1000;
 const T = join(tmpdir(), "loop-fuzz-");
-let withRevert = 0, withMain = 0; let runs = 0, pushes = 0, goes = 0, cand = 0, stuck = 0;
+let withRevert = 0, withMain = 0; let runs = 0, pushes = 0, goes = 0, cand = 0, stuck = 0, split = 0;
 const bad: string[] = [];
 while (Date.now() < end && bad.length < 3) {
   let st = ++seed * 7919;
@@ -105,8 +105,9 @@ while (Date.now() < end && bad.length < 3) {
     inF = [];
   };
   const toRevert = (t: string, tip: string) => { const h = hist(tip); return cov(t).filter((c) => h.has(c) && !undoneIn(h, c)); };
-  // Rejected merges whose revert left the candidate: /left named them.
-  const bare = (t: string, tip: string) => { const h = hist(tip); return ((s as any).state.spans ?? []).filter((x: any) => x.taskId === t && x.to === Number.MAX_SAFE_INTEGER && !x.late?.length).flatMap((x: any) => x.of ?? []).filter((c: string) => h.has(c) && !undoneIn(h, c)); };
+  // Merges of an open rejection with no revert: it left the candidate (/left
+  // named them), or it is not whole yet.
+  const bare = (t: string, tip: string) => { const h = hist(tip); return ((s as any).state.spans ?? []).filter((x: any) => x.taskId === t && x.to === Number.MAX_SAFE_INTEGER).flatMap((x: any) => x.of ?? []).filter((c: string) => h.has(c) && !undoneIn(h, c) && !undoneIn(hist(F), c)); };
   const rejected = (t: string) => { const i = s.get(t); return Boolean(i && signoffState(i) === "rejected"); };
   const mainRevert = (t: string) => {
     const of = [...new Set([...(rejected(t) ? toRevert(t, main) : []), ...bare(t, main)])] as string[];
@@ -141,7 +142,10 @@ while (Date.now() < end && bad.length < 3) {
       else if (op < 8) nil(t, [0, 1, 1, 1, 1, 4, 4, 6][rnd(8)]);
       else if (op === 8) mainRevert(t);
       else if (op === 9 || op === 10) {
-        const of = rejected(t) ? toRevert(t, F) : (bare(t, F) as string[]);
+        // All at once, or one commit for each.
+        const all = [...new Set([...(rejected(t) ? toRevert(t, F) : []), ...bare(t, F)])] as string[];
+        const of = rnd(2) && all.length ? [all[rnd(all.length)]] : all;
+        if (of.length < all.length) split++;
         if (of.length) { const r = on(F, () => revert(t, of)); F = r; inF.push(r); say(`late revert ${nm(r)}`, () => s.reverted(t, { commit: r })); }
       } else if (op === 11) {
         if (inF.length && !contains(origin, inF.at(-1)!)) {
@@ -199,6 +203,6 @@ while (Date.now() < end && bad.length < 3) {
   rmSync(dir, { recursive: true, force: true });
   runs++;
 }
-console.log(`runs ${runs} candidate pushes ${cand} (with a revert ${withRevert}, X past the start ${withMain}) point pushes ${pushes} pushes of a go ${goes} bad ${bad.length} stuck ${stuck}`);
+console.log(`runs ${runs} candidate pushes ${cand} (with a revert ${withRevert}, split reverts ${split}, X past the start ${withMain}) point pushes ${pushes} pushes of a go ${goes} bad ${bad.length} stuck ${stuck}`);
 for (const b of bad.slice(0, 1)) console.log(b);
 process.exit(bad.length || stuck ? 1 : 0);

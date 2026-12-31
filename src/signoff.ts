@@ -357,13 +357,19 @@ export class SignoffStore {
     }
   }
 
-  // The task's rejected merges with no revert now that this commit undoes, by
-  // open rejection. Each merge counts alone: some may be in main and others on
-  // the candidate only.
-  private undoes(taskId: string, commit: string, sure: boolean): { sp: Span; of: string[] }[] {
+  // The task's rejected merges that this commit undoes, by open rejection.
+  // Each merge counts alone: some may be in main and others on the candidate
+  // only. sure: only what git confirms. late: a commit on the candidate, so
+  // only the merges that no commit there undoes yet.
+  private undoes(taskId: string, commit: string, sure: boolean, late: boolean): { sp: Span; of: string[] }[] {
+    const hit = (sp: Span, o: string) => {
+      if (!this.git.contains(commit, o) || (late && sp.late?.some((r) => this.git.undone(r, o) !== "no"))) return false;
+      const u = this.git.undone(commit, o);
+      return u === "yes" || (!sure && u === "unknown");
+    };
     return (this.state.spans ?? [])
-      .filter((sp) => sp.taskId === taskId && sp.to === LATE && (sure || !sp.late?.length))
-      .map((sp) => ({ sp, of: (sp.of ?? []).filter((o) => this.git.contains(commit, o) && (sure ? this.git.undone(commit, o) === "yes" : this.git.undone(commit, o) !== "no")) }))
+      .filter((sp) => sp.taskId === taskId && sp.to === LATE)
+      .map((sp) => ({ sp, of: (sp.of ?? []).filter((o) => hit(sp, o)) }))
       .filter((x) => x.of.length);
   }
 
@@ -381,7 +387,7 @@ export class SignoffStore {
   // A revert made in main by itself ends the task's open rejections too, but
   // only what git confirms. Returns how many.
   private closeBy(taskId: string, commit: string, seq: () => number): number {
-    const hits = this.undoes(taskId, commit, true);
+    const hits = this.undoes(taskId, commit, true, false);
     for (const { sp, of } of hits) this.endPart(sp, of, { to: seq(), main: commit });
     return hits.length;
   }
@@ -601,12 +607,27 @@ export class SignoffStore {
       return answer(false);
     }
     const i = this.state.items[taskId];
-    // A rejection of its own: never part of an earlier one.
-    if (i && signoffState(i) === "rejected") return answer(this.revertItem(i, commit, late));
-    if (late || this.hostOf(commit)) {
-      // A revert on the candidate, of merges that have none now.
-      const hits = this.undoes(taskId, commit, false);
-      for (const { sp, of } of hits) this.endPart(sp, of, { to: LATE, late: [commit] });
+    const onCandidate = late || Boolean(this.hostOf(commit));
+    const rejected = Boolean(i && signoffState(i) === "rejected");
+    // The open rejections it reverts. Beside a rejected item, only for sure.
+    const hits = this.undoes(taskId, commit, rejected || !onCandidate, onCandidate);
+    const addTo = () => {
+      for (const { sp, of } of hits)
+        if (sp.late?.length) sp.late.push(commit);
+        else this.endPart(sp, of, { to: LATE, late: [commit] });
+    };
+    // The item's rejection is one of its own. A commit that reverts only
+    // merges of earlier ones leaves the item as it is.
+    if (i && rejected && (!hits.length || this.coveredCommits(i).some((c) => this.git.contains(commit, c) && this.git.undone(commit, c) !== "no"))) {
+      const removed = this.revertItem(i, commit, late);
+      if (onCandidate) {
+        addTo();
+        this.closeSpans();
+      }
+      return answer(removed);
+    }
+    if (onCandidate) {
+      addTo();
       // Else one more commit of a revert that is not whole yet.
       const known = spans.filter((sp) => sp.late?.length || (sp.main && this.git.brings(sp.main, commit)));
       const more = hits.length ? undefined : (known.filter((sp) => this.stillIn(sp)).at(-1) ?? known.at(-1));
