@@ -2,7 +2,7 @@ import { ANNOUNCE_UNTAGGED, ASK_BATCH_MS, NEW_TASKS_MS, CLASSIFY_MS, MAIN_REPO, 
 import { candidateGit } from "./candidate-git";
 import { ClosedTimes } from "./closed-times";
 import { type ImageDir } from "./images";
-import { dispatch, dueIn, nilAsks, stallCheck, type StallState, offBoard, parseTag, proposalRefusal, pushToWake, siteToWake, staleCards, status, tick, unclassified, unrecommended, wakeText, type DispatchResult, type Status, type TickResult, withdrawLine } from "./loop";
+import { dispatch, dueIn, EDITS_TITLE, nilAsks, stallCheck, type StallState, offBoard, parseTag, proposalRefusal, pushToWake, siteToWake, staleCards, status, tick, unclassified, unrecommended, wakeText, type DispatchResult, type Status, type TickResult, withdrawLine } from "./loop";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readJson, writeJson } from "./json-file";
@@ -190,6 +190,8 @@ POST /api/pause | /api/resume     pause stops dispatch and the tick; the first t
                                   waits for the Sign-off Scout (one message) and for the Curator (the new-task wake, which
                                   holds them unless a new task is P0) goes out every 10 minutes, not at the tick
                                   (lastAskBatch: at, scout, reported, changed).
+                                  Each start message is watched until it is in the worker's log or queue. In neither a minute
+                                  later: the app sends it again, once (lastDispatch.result.resent).
 Stall alarm (Nil, 2026-12-05): after each dispatch the app checks two conditions. short: a ready task waits and fewer
                                   workers are in a turn than the workers setting (or the workers that exist). idle: a ready
                                   task waits and no worker is in a turn. A background command counts as a turn, and a worker
@@ -323,7 +325,8 @@ GET  /api/signoff                 merged items, the merges not pushed yet (unpus
 Nil's buttons on the Sign-off tab: approve (optional {"note"}; with a note or comments on any entry it also files a P0
 "[go | ready] Sign-off changes: <title>" task with them, and the item holds the push point back, as a blocker with
 state "edits", until that task is closed unmerged, or merged and inside the push point, so the item goes out only with
-it; a new item for the task, a re-merge or an undo keeps that hold, so the next approval waits for it too);
+it; a new item for the task, a re-merge or an undo keeps that hold, so the next approval waits for it too. Dispatch
+holds these tasks until none has come for 5 minutes, 15 at most, and gives one worker up to 8 of them in one message);
 reject (a note, plus any comments; refused once origin/main has the merge; the app messages Main "/isomux-main revert ..." a minute later, and the item's
 "revertIn" counts down to it); undo (an approval until the push go, Main's push, or origin/main has the merge, a rejection until Main gets the revert request;
 an unstarted Sign-off changes task the approval filed is closed as obsolete, a started one stays and "edits" says
@@ -995,7 +998,7 @@ async function route(req: Request): Promise<Response> {
         const description = signoff.editsDescription(item, note, new Date().toISOString().slice(0, 10));
         let created;
         try {
-          created = await office.createTask({ title: `[go | ready] Sign-off changes: ${title}`, description, priority: "P0", roomId: ROOM_ID });
+          created = await office.createTask({ title: `[go | ready] ${EDITS_TITLE}${title}`, description, priority: "P0", roomId: ROOM_ID });
         } catch (err) {
           return json({ error: `the board refused the Sign-off changes task (${String(err instanceof Error ? err.message : err)}); the item is not approved yet` }, 502);
         }

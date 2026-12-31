@@ -1,7 +1,7 @@
 // Dispatch and tick. The board is the loop's only state: every run reads it
 // fresh and keeps nothing between runs.
 
-import { DECIDER, LOOP_PRIORITIES, MAIN_NAME, ROOM_ID, STALL_MS, WORKER_NAMES } from "./config";
+import { DECIDER, EDITS_BATCH, EDITS_MAX_WAIT_MS, EDITS_QUIET_MS, LOOP_PRIORITIES, MAIN_NAME, ROOM_ID, STALL_MS, WORKER_NAMES } from "./config";
 import type { Agent, Office, Task } from "./office";
 import type { Author } from "./returns";
 import { startLine, type Starts } from "./starts";
@@ -254,7 +254,8 @@ export function withState(tasks: Task[], state: string): Task[] {
 
 export type DispatchResult = {
   // second: the worker also holds tasks that wait (secondTaskWorkers).
-  assigned: { worker: string; taskId: string; messaged: boolean; part?: true; second?: true }[];
+  // batch: one of several Sign-off changes tasks the worker got in one message.
+  assigned: { worker: string; taskId: string; messaged: boolean; part?: true; second?: true; batch?: true }[];
   conflicts: string[];
   // Ready tasks the server refused because their holder is a killed agent.
   killed: string[];
@@ -315,6 +316,19 @@ export function partSlots(tasks: Task[], parts: Map<string, string>): { engaged:
 export function liveAuthor(author: Author | undefined, agents: Agent[]): Agent | undefined {
   if (!author || !WORKER_NAMES.includes(author.name)) return undefined;
   return agents.find((a) => (author.agentId ? a.id === author.agentId : a.name === author.name));
+}
+
+// The Sign-off changes tasks the server files when Nil approves an item with
+// a comment (board task a6b9f9f4: five small ones took five workers and five
+// gates). One worker gets those that are ready together.
+export const EDITS_TITLE = "Sign-off changes: ";
+export function isEdits(t: Task): boolean {
+  return Boolean(parseTag(t.title)?.rest.startsWith(EDITS_TITLE));
+}
+// Whether more of a burst may still come.
+export function editsCollect(edits: Task[], now: number): boolean {
+  const at = edits.map((t) => t.createdAt);
+  return at.length > 0 && now - Math.max(...at) < EDITS_QUIET_MS && now - Math.min(...at) < EDITS_MAX_WAIT_MS;
 }
 
 // Each worker starts its task in a fresh conversation: dispatch clears it
@@ -404,10 +418,8 @@ export async function dispatch(
     return ok;
   }
 
-  // One claim; true when the worker got the task. part: the worker goes on
-  // with the next part of its task in the conversation it has. It gets a
-  // message too (board task a6b9f9f4: Worker 8 waited 32 minutes for one).
-  async function claim(worker: Agent, task: Task, part = false): Promise<boolean> {
+  // One claim; true when the worker got the task.
+  async function claim(worker: Agent, task: Task): Promise<boolean> {
     const res = await office.patchTask(task.id, {
       version: task.version,
       assignee: worker.name,
@@ -423,29 +435,42 @@ export async function dispatch(
     }
     busy.add(worker.id);
     given.push(task);
+    return true;
+  }
+
+  // The message that starts a claimed task, or a batch of them. part: the
+  // worker goes on with the next part of its task in the conversation it has.
+  // It gets a message too (board task a6b9f9f4: Worker 8 waited 32 minutes
+  // for one).
+  async function start(worker: Agent, batch: Task[], part = false): Promise<void> {
+    const task = batch[0];
     // An unreadable history leaves the edit out, not the dispatch.
-    const edited = part ? undefined : await office.lastEdited(task.id).catch(() => undefined);
+    const many = batch.length > 1;
+    const edited = part || many ? undefined : await office.lastEdited(task.id).catch(() => undefined);
     const also = part ? { part: true as const } : second.has(worker.id) ? { second: true as const } : {};
     const text =
-      `${startLine(task.id)}\n${task.title}\n` +
-      (part
+      `${startLine(task.id)}\n` +
+      (many ? `A batch of ${batch.length} sign-off changes tasks, all yours: see "A batch" in the skill.\n` : "") +
+      batch.map((t) => `${many ? `${t.id} ` : ""}${t.title}\n`).join("") +
+      (many
+        ? ""
+        : part
         ? "The next part of this task starts now, in the conversation you have: go on with what the task says is left. If you are at work on it already, this message changes nothing."
         : ageLine(task.createdAt, edited, now)) +
       ("second" in also ? `\nYou also hold ${held(tasks, worker).map((t) => t.id).join(", ")}, which waits: see "A second task" in the skill.` : "");
-    const start = starts?.add({ agentId: worker.id, worker: worker.name, taskId: task.id, text }, now);
+    const watch = starts?.add({ agentId: worker.id, worker: worker.name, taskId: task.id, text }, now);
     const messaged = await office.message(text, worker.id);
-    if (start) starts!.sent(start, now, messaged);
+    if (watch) starts!.sent(watch, now, messaged);
     if (!messaged) out.errors.push(`message to ${worker.name} about ${task.id} failed; the next dispatch sends it again`);
-    out.assigned.push({ worker: worker.name, taskId: task.id, messaged, ...also });
-    return true;
+    for (const t of batch) out.assigned.push({ worker: worker.name, taskId: t.id, messaged, ...also, ...(many ? { batch: true as const } : {}) });
   }
 
   // A free author takes its own task first, before any new one.
   for (const task of queue) {
     const w = author.get(task.id);
     if (!w || busy.has(w.id) || blockerOf(task, given)) continue;
-    if (returnTo(task.id)?.part) await claim(w, task, true);
-    else if (await clear(w)) await claim(w, task);
+    const part = Boolean(returnTo(task.id)?.part);
+    if ((part || (await clear(w))) && (await claim(w, task))) await start(w, [task], part);
   }
   // A worker between the parts of a task takes no other task.
   // One whose task waits (partSlots) holds no slot.
@@ -453,7 +478,9 @@ export async function dispatch(
   const engaged = new Set([...between.engaged, ...out.assigned.map((a) => agents.find((x) => x.name === a.worker)!.id)]);
   for (const id of [...engaged, ...between.parked]) busy.add(id);
   // The rest go in queue order; a task whose author lives waits for it.
-  const rest = queue.filter((t) => !author.get(t.id));
+  const unowned = queue.filter((t) => !author.get(t.id));
+  const hold = editsCollect(unowned.filter(isEdits), now);
+  const rest = unowned.filter((t) => !(hold && isEdits(t)));
   const free = freeWorkers(agents, tasks, n, waits, engaged, between.parked);
   for (const worker of [...free, ...secondTaskWorkers(agents, tasks, n, waits, engaged, between.parked)]) {
     if (busy.has(worker.id)) continue;
@@ -462,7 +489,15 @@ export async function dispatch(
     if (!(await clear(worker))) continue;
     while (rest.length > 0) {
       const t = rest.shift()!;
-      if (!blockerOf(t, given) && (await claim(worker, t))) break;
+      if (blockerOf(t, given)) continue;
+      // Tasks of one batch may overlap: one worker does them one by one.
+      const more = isEdits(t) ? rest.filter((x) => isEdits(x) && !blockerOf(x, given)).slice(0, EDITS_BATCH - 1) : [];
+      const got: Task[] = [];
+      for (const x of [t, ...more]) if (await claim(worker, x)) got.push(x);
+      rest.splice(0, rest.length, ...rest.filter((x) => !more.includes(x)));
+      if (!got.length) continue;
+      await start(worker, got);
+      break;
     }
   }
   return out;

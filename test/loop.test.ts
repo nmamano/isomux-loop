@@ -935,3 +935,63 @@ describe("stall alarm", () => {
     expect(stallCheck([agent("Isomux Worker 1")], [r], 1, "P1", () => undefined, new Map(), 0, {}).state).toEqual({});
   });
 });
+
+// Board task a6b9f9f4: Nil approves with small comments in bursts.
+describe("sign-off changes in one batch", () => {
+  const MIN = 60_000;
+  const edits = (ago: number, over: Partial<Task> = {}) => task({ title: `[go | ready] Sign-off changes: item ${ago}`, priority: "P0", createdAt: NOW - ago * MIN, ...over });
+  const two = () => [agent("Isomux Worker 1"), agent("Isomux Worker 2")];
+  const given = (r: { assigned: { worker: string; taskId: string }[] }) => r.assigned.map((a) => [a.taskId, a.worker.at(-1)]);
+
+  test("one worker gets all of them in one message, the next worker the next task", async () => {
+    const [a, b, c] = [edits(9), edits(8), edits(6)];
+    const other = task({ title: "[go | ready] other", priority: "P1" });
+    const k = stubOffice([c, other, a, b], two());
+    const res = await dispatch(k.office, 2, NOW);
+    expect(given(res)).toEqual([[a.id, "1"], [b.id, "1"], [c.id, "1"], [other.id, "2"]]);
+    expect(res.assigned.map((x) => x.batch)).toEqual([true, true, true, undefined]);
+    expect(res.conflicts).toEqual([]);
+    const mine = k.messages.filter((m) => m.to === "id-Isomux Worker 1");
+    expect(mine).toHaveLength(1);
+    expect(mine[0].text).toStartWith(`/isomux-loop-worker ${a.id}\n`);
+    for (const t of [a, b, c]) expect(mine[0].text).toContain(`${t.id} ${t.title}`);
+    expect(k.calls.filter((x) => x === "clear id-Isomux Worker 1")).toHaveLength(1);
+  });
+
+  test("they wait while more may come, 15 minutes at most; other tasks do not", async () => {
+    const other = task({ title: "[go | ready] other", priority: "P1" });
+    const run = async (...ages: number[]) => {
+      const mine = ages.map((n) => edits(n));
+      const k = stubOffice([...mine, { ...other }], two());
+      const ids = (await dispatch(k.office, 2, NOW)).assigned.map((a) => a.taskId);
+      return [mine.filter((t) => ids.includes(t.id)).length, ids.includes(other.id)];
+    };
+    expect(await run(9, 4)).toEqual([0, true]);
+    expect(await run(9, 5)).toEqual([2, true]);
+    expect(await run(15, 1)).toEqual([2, true]);
+  });
+
+  test("one alone starts as any task", async () => {
+    const a = edits(6);
+    const k = stubOffice([a], two());
+    expect((await dispatch(k.office, 2, NOW)).assigned).toEqual([{ worker: "Isomux Worker 1", taskId: a.id, messaged: true }]);
+    expect(k.messages[0].text).toStartWith(`/isomux-loop-worker ${a.id}\n${a.title}\nFiled today`);
+  });
+
+  test("a batch leaves out a task someone else took, and one that overlaps another worker's task of this run", async () => {
+    const [a, b, c] = [edits(9), edits(8), edits(7, { description: "Areas: ui/chat" })];
+    const chat = task({ title: "[go | ready] chat", priority: "P0", createdAt: 1, description: "Areas: ui/chat" });
+    const k = stubOffice([a, b, c, chat], two(), [a.id]);
+    const res = await dispatch(k.office, 2, NOW);
+    expect(given(res)).toEqual([[chat.id, "1"], [b.id, "2"]]);
+    expect(res.conflicts).toEqual([a.id]);
+  });
+
+  test("tasks of one batch may overlap each other, and a batch has at most 8", async () => {
+    const many = Array.from({ length: 10 }, (_, n) => edits(14 - n / 2, { description: "Areas: docs" }));
+    const k = stubOffice(many, two());
+    const res = await dispatch(k.office, 2, NOW);
+    expect(given(res)).toEqual(many.slice(0, 8).map((t) => [t.id, "1"]));
+    expect(many.slice(8).every((t) => t.status === "open")).toBe(true);
+  });
+});

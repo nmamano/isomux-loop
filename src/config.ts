@@ -20,6 +20,13 @@ export const MAIN_REPO = "/home/nil/nil/isomux";
 export const SCOUT_NAME = "Isomux Sign-off Scout";
 
 export const DISPATCH_MS = 2 * 60_000;
+// Nil approves with small comments in bursts, a few minutes apart, and each
+// comment files a Sign-off changes task. Dispatch holds them until none has
+// come for EDITS_QUIET_MS, or the oldest waits EDITS_MAX_WAIT_MS, then gives
+// one worker up to EDITS_BATCH of them.
+export const EDITS_QUIET_MS = 5 * 60_000;
+export const EDITS_MAX_WAIT_MS = 15 * 60_000;
+export const EDITS_BATCH = 8;
 // A start message has this long to reach the worker's log or queue before the
 // app sends it again; a start it cannot check is dropped after the second time.
 export const START_CHECK_MS = 60_000;

@@ -28,11 +28,12 @@ function setup() {
   const dir = tempDir();
   const starts = new Starts(dir);
   const T = 1_000_000;
+  const add = () => starts.add({ agentId: "w1", worker: "Isomux Worker 1", taskId: task.id, text: "/isomux-loop-worker abcd1234" }, T);
   const give = () => dispatch(office, 1, T, null, undefined, starts);
   // Read from disk each time, as after an app restart.
   const check = (after: number) => checkStarts(office, new Starts(dir), T + after);
   const left = () => new Starts(dir).list().length;
-  return { task, world, give, check, left, T };
+  return { task, world, add, give, check, left, T };
 }
 const M = START_CHECK_MS;
 
@@ -46,7 +47,16 @@ describe("start messages", () => {
     expect(k.world.sent).toEqual([k.world.sent[0], k.world.sent[0]]);
     expect((await k.check(M + 1)).resent).toEqual([]);
     const last = await k.check(2 * M);
+    // The first one counts too when it turns up late.
+    expect(k.world.since).toBe(k.T);
     expect([last.resent, last.errors.length, k.world.sent.length, k.left()]).toEqual([[], 1, 2, 0]);
+  });
+
+  test("a start the app did not get to send before it ended is sent after its restart", async () => {
+    const k = setup();
+    Object.assign(k.task, { status: "in_progress", assignee: "Isomux Worker 1" });
+    k.add();
+    expect((await k.check(M)).resent).toHaveLength(1);
   });
 
   test("a message in the worker's log or queue is not sent again; a queued one is still watched", async () => {
