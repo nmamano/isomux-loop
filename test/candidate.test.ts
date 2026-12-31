@@ -1,88 +1,8 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { candidateGit } from "../src/candidate-git";
+import { describe, expect, test } from "bun:test";
 import { PUSH_LOCK_MS } from "../src/config";
-import { SignoffStore, signoffState } from "../src/signoff";
+import { signoffState } from "../src/signoff";
 import { ValidationError } from "../src/store";
-import { tempDir } from "./tmp";
-
-// Board task fd2760c8, on a real repository: local main holds x1 (task src),
-// x (the candidate X, task other) and later (task next, after X). A late fix
-// is a commit on X.
-const roots: string[] = [];
-afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
-
-function scratch(): string {
-  const dir = mkdtempSync(join(tmpdir(), "loop-candidate-"));
-  roots.push(dir);
-  return dir;
-}
-function tools(repo: string) {
-  const git = (...args: string[]) => {
-    const r = Bun.spawnSync(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]);
-    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
-    return r.stdout.toString().trim();
-  };
-  const commit = (name: string) => {
-    writeFileSync(join(repo, name), name);
-    git("add", name);
-    git("commit", "-q", "-m", name);
-    return git("rev-parse", "HEAD");
-  };
-  return { git, commit };
-}
-// The same start for every test, made once.
-const start0 = scratch();
-const [base, x1, x, later] = (() => {
-  const { git, commit } = tools(start0);
-  git("init", "-q", "-b", "main");
-  return ["base", "x1", "x", "later"].map(commit);
-})();
-
-function setup(paths: string[] | null = null) {
-  const repo = scratch();
-  cpSync(start0, repo, { recursive: true });
-  const { git, commit } = tools(repo);
-  // A commit on top of another, off main.
-  const on = (parent: string, name: string) => {
-    git("checkout", "-q", "--detach", parent);
-    const sha = commit(name);
-    git("checkout", "-q", "main");
-    return sha;
-  };
-  const intoMain = (tip: string) => {
-    git("merge", "-q", "--no-ff", "-m", "merge the candidate", tip);
-    return git("rev-parse", "HEAD");
-  };
-  const push = (sha: string) => git("update-ref", "refs/remotes/origin/main", sha);
-  push(base);
-  const facts = candidateGit(repo);
-  let now = 1;
-  const dir = tempDir();
-  const open = () => new SignoffStore(dir, () => now, (c) => c, () => paths, () => true, (c) => facts.contains("refs/remotes/origin/main", c), facts);
-  const s = open();
-  const post = (taskId: string) => s.put({ taskId, title: taskId, copy: [{ where: "docs/a.md", old: "a", new: "b" }] });
-  for (const [id, sha] of [["src", x1], ["other", x], ["next", later]]) {
-    post(id);
-    s.merged(id, { commit: sha });
-  }
-  s.approve("other");
-  s.approve("next");
-  const ids = () => s.unpushedList().map((u) => u.taskId);
-  return { git, facts, s, open, post, on, intoMain, push, x1, x, later, commit, ids, wait: (ms: number) => (now += ms) };
-}
-// The usual case: Nil asked for a change to src, and the task fix made it on X.
-function withFix() {
-  const k = setup();
-  k.s.approve("src", "fix", "change it");
-  const f = k.on(k.x, "fix");
-  k.post("fix");
-  k.s.merged("fix", { commit: f });
-  return { ...k, f };
-}
-const start = (k: { s: SignoffStore; x: string }, as: string, carries: string[], more = {}) => k.s.pushStart({ commit: k.x, as, carries, ...more });
+import { setup, start, withFix } from "./candidate-repo";
 
 describe("release candidate", () => {
   test("a late fix waits for Nil, is no push point, and holds no push of main back", () => {
@@ -241,7 +161,9 @@ describe("release candidate", () => {
   test("a fix commit made again needs the old one off the list and a new sign-off", () => {
     const k = withFix();
     k.s.approve("fix");
-    k.s.reverted("fix", { commit: k.later });
+    expect(() => k.s.reverted("fix", { commit: k.later })).toThrow("/left");
+    expect(k.s.left("fix", { commit: k.f })).toEqual({ left: "fix" });
+    expect(() => k.s.left("fix", { commit: k.f })).toThrow(ValidationError);
     const again = k.on(k.x, "fix-again");
     k.s.merged("fix", { commit: again });
     expect(() => start(k, again, ["fix"])).toThrow("waits for Nil");
@@ -338,8 +260,8 @@ describe("release candidate", () => {
   test("a named revert on the candidate: X goes out with it, and the rejection holds no later push", () => {
     const k = setup();
     k.s.recordReject("src", "no");
-    const r = k.on(k.x, "revert");
-    expect(() => start(k, r, ["src"])).toThrow("Nil rejected it");
+    const r = k.undo(k.x, k.x1);
+    expect(() => start(k, r, ["src"])).toThrow("no revert is reported");
     expect(() => k.s.reverted("other", { commit: r })).toThrow(ValidationError);
     expect(k.s.reverted("src", { commit: r })).toEqual({ removed: true, late: true });
     expect(k.s.pushCheck().sha).toBeNull();
@@ -361,7 +283,7 @@ describe("release candidate", () => {
     for (const mainFirst of [false, true]) {
       const k = setup();
       k.s.recordReject("src", "no");
-      const r = k.on(k.x, "revert");
+      const r = k.undo(k.x, k.x1);
       if (!mainFirst) k.s.reverted("src", { commit: r });
       const m = k.intoMain(r);
       k.s.reverted("src", { commit: m });
@@ -379,9 +301,9 @@ describe("release candidate", () => {
     const k = setup();
     k.s.undo("other");
     for (const id of ["src", "other"]) k.s.recordReject(id, "no");
-    const r = k.on(k.x, "revert");
+    const r = k.undo(k.x, k.x1);
     k.s.reverted("src", { commit: r });
-    k.s.reverted("other", { commit: k.commit("revert-other") });
+    k.s.reverted("other", { commit: k.undoMain(k.x) });
     expect(() => start(k, r, ["src"])).toThrow("between a rejected merge and its revert");
   });
 
@@ -389,7 +311,7 @@ describe("release candidate", () => {
     const k = withFix();
     k.s.undo("src");
     k.s.recordReject("src", "no");
-    const r = k.on(k.f, "revert");
+    const r = k.undo(k.f, k.x1);
     k.s.reverted("src", { commit: r });
     k.s.approve("fix");
     const m = k.intoMain(r);
@@ -398,8 +320,8 @@ describe("release candidate", () => {
 
     const j = setup();
     j.s.recordReject("src", "no");
-    j.s.reverted("src", { commit: j.on(j.x, "revert") });
-    const again = j.commit("revert-in-main");
+    j.s.reverted("src", { commit: j.undo(j.x, j.x1) });
+    const again = j.undoMain(j.x1);
     j.s.reverted("src", { commit: again });
     expect(j.s.pushCheck()).toMatchObject({ ok: true, sha: again });
   });
@@ -407,7 +329,7 @@ describe("release candidate", () => {
   test("a rejected task whose revert and new fix are both on the candidate goes out under its one name", () => {
     const k = setup();
     k.s.recordReject("src", "no");
-    const r = k.on(k.x, "revert");
+    const r = k.undo(k.x, k.x1);
     k.s.reverted("src", { commit: r });
     const f = k.on(r, "redone");
     k.post("src");
@@ -424,14 +346,14 @@ describe("release candidate", () => {
     const k = withFix();
     k.s.recordReject("fix", "no");
     expect(k.s.revertText(k.s.get("fix")!)).toContain(k.f);
-    const r = k.on(k.f, "revert");
+    const r = k.undo(k.f, k.f);
     k.s.reverted("fix", { commit: r });
     // src still waits for its change on the board; once that task is closed, both commits are accounted for.
     expect(k.s.pushStart({ commit: k.x, as: r, carries: ["fix"], check: true }, () => true)).toMatchObject({ as: r });
 
     const j = withFix();
     j.s.recordReject("fix", "no");
-    j.s.reverted("fix", { commit: j.later });
+    j.s.left("fix", { commit: j.f });
     expect([j.s.get("fix"), j.ids()]).toEqual([undefined, ["src", "other", "next"]]);
     expect(j.s.pushCheck(() => true)).toMatchObject({ ok: true, sha: j.later });
   });
@@ -468,7 +390,7 @@ describe("release candidate", () => {
 
   test("a task with a part in main after X keeps that part when its fix goes out", () => {
     const k = setup();
-    k.s.approve("src", "fix", "change it");
+    k.s.approve("src");
     const f = k.on(k.x, "fix");
     const p2 = k.commit("part2");
     k.post("fix");

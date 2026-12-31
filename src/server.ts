@@ -279,14 +279,23 @@ POST /api/signoff/:taskId/edits   {"task"}: a Sign-off changes task filed by han
 POST /api/signoff/:taskId/reverted  Isomux Main after a revert Nil asked for: {"commit"}. The item leaves the list. The
                                   revert request names every merge the item covers (items[].covered), pushed parts too; revert them all.
                                   A revert made on a release candidate is late, as above: report each of its commits, and
-                                  later the merge commit. For a late fix whose commit leaves the candidate (rejected, or
-                                  made again as a new commit), report local main's sha; then report the new commit.
+                                  later the merge commit. A revert covers only the merges below it: "removed":false means
+                                  that the item stays rejected for the others, and items[].covered lists them. Revert those
+                                  where they are (in main, or on the candidate) and report that too. Beside a candidate, a
+                                  sha that does not revert the merges is refused.
+POST /api/signoff/:taskId/left    Isomux Main when a late commit is not in the release candidate any more (made again, or
+                                  left out): {"commit"} (that fix or revert). Only that commit leaves: the task's merges in
+                                  main, its rejection and its other commits stay. Then report the new commit, if there is one.
+                                  An approved item waits for Nil again. "unreverted": rejected merges that have no revert now.
+                                  400 once local main has the commit.
 POST /api/signoff/push-start      Isomux Main's push unit, after its CI and right before git push: {"commit"}. 400 when the
                                   sha is not one Main may push now (Nil undid an approval, say, or a Sign-off changes task
                                   merged after the sha): do not push. Else, until /pushed, /push-end or 10 minutes, no
                                   undo, rejection, new post or approval with changes touches an item the push takes.
                                   For a release candidate F, {"commit":X,"as":F,"carries":[taskIds]}: the late fixes and
-                                  reverts of those tasks count as part of the push, so they do not hold X back. X may be on
+                                  reverts of those tasks count as part of the push, so they do not hold X back. A named task
+                                  ends the wait of an item for its Sign-off changes task only when every merge of it is in X
+                                  or F, and not reverted. X may be on
                                   GitHub already. 400 when a named task has no fix or revert in F, when its fix is not
                                   signed off (or waits for a Sign-off changes task that is not in the push), or when F has a
                                   commit on top of X that is not on origin/main and that no named task reported. "check":true
@@ -953,7 +962,7 @@ async function route(req: Request): Promise<Response> {
     signoff.recordPushGo(check.sha!);
     return json({ sent: text });
   }
-  const so = path.match(/^\/api\/signoff\/([^/]+)\/(images|merged|reverted|approve|reject|undo|comments|edits|scout)$/);
+  const so = path.match(/^\/api\/signoff\/([^/]+)\/(images|merged|reverted|left|approve|reject|undo|comments|edits|scout)$/);
   if (so && m === "POST") {
     const taskId = decodeURIComponent(so[1]);
     // Merges, reverts and Nil's buttons move tasks between diagram states.
@@ -987,6 +996,8 @@ async function route(req: Request): Promise<Response> {
         return json(signoff.setScout(taskId, await body(req)));
       case "reverted":
         return json(signoff.reverted(taskId, await body(req)));
+      case "left":
+        return json(signoff.left(taskId, await body(req)));
       case "approve": {
         // Comments or a note make the approval file a Sign-off changes task as well.
         // An approve without a body (as before the note) is still valid.
