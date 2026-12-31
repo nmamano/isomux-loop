@@ -12,8 +12,8 @@ import type { Office, Task } from "./office";
 // agentId: the worker's id when the board had it, so a new worker with a
 // killed worker's name does not count as the author.
 // part: the task merged in parts and its worker goes on with the next part
-// (board task d0c8c4a7): it gets the task back as is, with no fresh
-// conversation and no message, and takes no other task meanwhile.
+// (board task d0c8c4a7): it gets the task back in the
+// conversation it has, with no fresh one, and takes no other task meanwhile.
 export type Author = { name: string; agentId?: string; part?: true };
 
 export class Returns {

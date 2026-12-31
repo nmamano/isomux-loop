@@ -49,6 +49,9 @@ export interface Office {
   patchTask(id: string, body: Record<string, unknown>): Promise<PatchResult>;
   // Without a target the message goes to the app's configured target.
   message(text: string, targetAgentId?: string): Promise<boolean>;
+  // Where a message that begins with text is, sent at since or later: in the
+  // agent's log, in its queue, or nowhere. Throws when either is unreadable.
+  hasMessage?(agentId: string, text: string, since: number): Promise<"read" | "queued" | "no">;
   // Clears the agent's conversation (POST /api/agents/:id/new-conversation;
   // the app has the reach of its privileged owner, Isomux Curator). The
   // server clears even an agent in a turn, so the caller checks it is idle.
@@ -173,6 +176,17 @@ export function httpOffice(token: string, base = OFFICE): Office {
         console.error(`message_failed ${String(err)}`);
         return false;
       }
+    },
+    async hasMessage(agentId, text, since) {
+      const agent = `/api/agents/${encodeURIComponent(agentId)}`;
+      // The queue first: a message that leaves it meanwhile is in the log then.
+      const q = await getJson<{ queue: { text?: string }[] }>(`${agent}/queue`);
+      if (q.queue.some((m) => m.text?.includes(text))) return "queued";
+      const r = await getJson<{ totalMatches: number | null; matchesFoundBeforeTimeout?: number }>(
+        `${agent}/logs?q=${encodeURIComponent(text)}&kind=user_message&after=${since - 1}&limit=1`,
+      );
+      if (r.totalMatches === null && !r.matchesFoundBeforeTimeout) throw new Error("the log search ran out of time");
+      return r.totalMatches === 0 ? "no" : "read";
     },
     async conversationId(agentId) {
       const r = await getJson<{ currentSessionId: string | null; sessions: { sessionId: string; lastModified: number }[] }>(`/api/agents/${encodeURIComponent(agentId)}/sessions`);

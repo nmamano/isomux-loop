@@ -20,6 +20,10 @@ export const MAIN_REPO = "/home/nil/nil/isomux";
 export const SCOUT_NAME = "Isomux Sign-off Scout";
 
 export const DISPATCH_MS = 2 * 60_000;
+// A start message has this long to reach the worker's log or queue before the
+// app sends it again; a start it cannot check is dropped after the second time.
+export const START_CHECK_MS = 60_000;
+export const START_GIVE_UP_MS = 30 * 60_000;
 // The 5-hour guard reads the usage window this often (usage-guard.ts).
 export const USAGE_MS = 5 * 60_000;
 export const TICK_MS = 60 * 60_000;

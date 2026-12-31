@@ -11,6 +11,7 @@ import { page } from "./page";
 import { PacketStore, packetState } from "./packets";
 import { NewTasks, type NewTasksRun } from "./new-tasks";
 import { PauseFlag } from "./pause";
+import { checkStarts, Starts } from "./starts";
 import { ScoutQueue, scoutText } from "./scout-queue";
 import { fiveHour, UsageGuard, type GuardRun } from "./usage-guard";
 import { type Author, packetAuthor, partAuthor, Returns } from "./returns";
@@ -33,6 +34,7 @@ const packets = new PacketStore(dataDir);
 // Before the first record (task 8307e0fb): packets posted earlier get their authors once.
 const returnsNew = !existsSync(join(dataDir, "returns.json"));
 const returns = new Returns(dataDir);
+const starts = new Starts(dataDir);
 {
   const others = packets.list().filter((p) => packetState(p) === "applied").map((p) => ({ taskId: p.taskId, choice: p.decision!.choice, at: p.applied!.at }));
   const kept = store.backfillKept(others);
@@ -242,7 +244,7 @@ POST /api/signoff/:taskId/images  raw PNG/JPEG/WebP bytes, ?caption=..., as for 
 POST /api/signoff/:taskId/merged  Isomux Main after EVERY merge, item or not: {"commit"}. The sha is what a push go names.
                                   A task still open after it (merged in parts) goes back to its last holder, if that is one
                                   of the loop's workers, when it is
-                                  ready again, with no fresh conversation and no message; that worker takes no other
+                                  ready again: the start message says so, and there is no fresh conversation; that worker takes no other
                                   task meanwhile (status board.betweenParts).
                                   Only merged items show, so an item waits unseen until this call. A task with no code
                                   (copy only, for example a comment draft) has nothing to merge: Main reports it with the
@@ -391,13 +393,19 @@ async function runDispatch(): Promise<Run<DispatchResult> | null> {
     setStall({});
     return null;
   }
-  const run = await exclusive(() => dispatch(office, pause.workers, Date.now(), pause.minPriority, (id) => returns.get(id)));
+  const run = await exclusive(async () => {
+    const checked = await checkStarts(office, starts, Date.now());
+    const out = await dispatch(office, pause.workers, Date.now(), pause.minPriority, (id) => returns.get(id), starts);
+    return { ...out, resent: checked.resent, errors: [...checked.errors, ...out.errors] };
+  });
   if (run) {
     // A task given out no longer goes back: its next packet records its author anew.
     returns.drop(run.result?.assigned.map((a) => a.taskId) ?? []);
     lastDispatch = run;
     statusCache = null;
     if (run.result?.assigned.length) console.log(`dispatch ${JSON.stringify(run.result.assigned)}`);
+    if (run.result?.resent.length) console.log(`start messages sent again: ${JSON.stringify(run.result.resent)}`);
+    for (const e of run.result?.errors ?? []) console.error(`dispatch: ${e}`);
     if (run.result?.killed.length) console.log(`dispatch: held by a killed worker: ${run.result.killed.join(", ")}`);
     await runStallCheck().catch((err) => console.error(`stall check: ${err}`));
   }

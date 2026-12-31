@@ -4,6 +4,7 @@
 import { DECIDER, LOOP_PRIORITIES, MAIN_NAME, ROOM_ID, STALL_MS, WORKER_NAMES } from "./config";
 import type { Agent, Office, Task } from "./office";
 import type { Author } from "./returns";
+import { startLine, type Starts } from "./starts";
 
 // "auto" and "decide" are the old names of go and design (Nil, 2026-10-19);
 // old tags still count.
@@ -102,7 +103,7 @@ function workers(agents: Agent[], n = WORKER_NAMES.length): Agent[] {
 // Since isomux task 83f71be9 a task carries its holder's agent id: a new
 // worker with a killed worker's name does not hold the killed one's task.
 // A row with no id matches by name, as before.
-export function holds(t: Task, worker: Agent): boolean {
+export function holds(t: Task, worker: Pick<Agent, "id" | "name">): boolean {
   return t.assigneeAgentId ? t.assigneeAgentId === worker.id : t.assignee === worker.name;
 }
 
@@ -263,6 +264,8 @@ export type DispatchResult = {
   // back to ready (smart dispatch).
   waits?: { taskId: string; blocker: string }[];
   readied?: string[];
+  // Start messages sent again (starts.ts).
+  resent?: { worker: string; taskId: string }[];
   errors: string[];
 };
 
@@ -322,12 +325,14 @@ export function liveAuthor(author: Author | undefined, agents: Agent[]): Agent |
 // author, also a worker above n, and waits while the author holds another
 // task that does not wait; only a gone author lets another worker take it
 // (task 8307e0fb).
+// starts: the start messages the app watches until the worker has them.
 export async function dispatch(
   office: Office,
   n: number,
   now = Date.now(),
   floor: string | null = null,
   returnTo: (taskId: string) => Author | undefined = () => undefined,
+  starts?: Starts,
 ): Promise<DispatchResult> {
   const out: DispatchResult = { assigned: [], conflicts: [], killed: [], inTurn: [], waits: [], readied: [], errors: [] };
   const [tasks, agents] = await Promise.all([office.tasks(), office.agents()]);
@@ -400,7 +405,8 @@ export async function dispatch(
   }
 
   // One claim; true when the worker got the task. part: the worker goes on
-  // with the next part of its task, so it gets no message.
+  // with the next part of its task in the conversation it has. It gets a
+  // message too (board task a6b9f9f4: Worker 8 waited 32 minutes for one).
   async function claim(worker: Agent, task: Task, part = false): Promise<boolean> {
     const res = await office.patchTask(task.id, {
       version: task.version,
@@ -417,18 +423,19 @@ export async function dispatch(
     }
     busy.add(worker.id);
     given.push(task);
-    if (part) {
-      out.assigned.push({ worker: worker.name, taskId: task.id, messaged: false, part: true });
-      return true;
-    }
     // An unreadable history leaves the edit out, not the dispatch.
-    const edited = await office.lastEdited(task.id).catch(() => undefined);
-    const also = second.has(worker.id) ? { second: true as const } : {};
+    const edited = part ? undefined : await office.lastEdited(task.id).catch(() => undefined);
+    const also = part ? { part: true as const } : second.has(worker.id) ? { second: true as const } : {};
     const text =
-      `/isomux-loop-worker ${task.id}\n${task.title}\n${ageLine(task.createdAt, edited, now)}` +
-      (also.second ? `\nYou also hold ${held(tasks, worker).map((t) => t.id).join(", ")}, which waits: see "A second task" in the skill.` : "");
+      `${startLine(task.id)}\n${task.title}\n` +
+      (part
+        ? "The next part of this task starts now, in the conversation you have: go on with what the task says is left. If you are at work on it already, this message changes nothing."
+        : ageLine(task.createdAt, edited, now)) +
+      ("second" in also ? `\nYou also hold ${held(tasks, worker).map((t) => t.id).join(", ")}, which waits: see "A second task" in the skill.` : "");
+    const start = starts?.add({ agentId: worker.id, worker: worker.name, taskId: task.id, text }, now);
     const messaged = await office.message(text, worker.id);
-    if (!messaged) out.errors.push(`message to ${worker.name} about ${task.id} failed; the tick retries it`);
+    if (start) starts!.sent(start, now, messaged);
+    if (!messaged) out.errors.push(`message to ${worker.name} about ${task.id} failed; the next dispatch sends it again`);
     out.assigned.push({ worker: worker.name, taskId: task.id, messaged, ...also });
     return true;
   }

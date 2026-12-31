@@ -372,8 +372,11 @@ describe("back to the packet's author", () => {
     const ready = task({ title: "[go | ready] parts", priority: "P3" });
     const second = stubOffice([ready, task({ title: "[go | ready] next", priority: "P0" })], [w(1), w(2)]);
     const res = await dispatch(second.office, 2, NOW, null, by({ [ready.id]: { name: "Isomux Worker 1", part: true } }));
-    expect(res.assigned.find((x) => x.taskId === ready.id)).toEqual({ worker: "Isomux Worker 1", taskId: ready.id, messaged: false, part: true });
-    expect(second.calls.filter((c) => c.includes("id-Isomux Worker 1"))).toEqual([]);
+    expect(res.assigned.find((x) => x.taskId === ready.id)).toEqual({ worker: "Isomux Worker 1", taskId: ready.id, messaged: true, part: true });
+    // It hears of the part, with the task first, and keeps its conversation.
+    expect(second.messages.find((x) => x.text.startsWith(`/isomux-loop-worker ${ready.id}\n`))?.to).toBe("id-Isomux Worker 1");
+    expect(second.calls).not.toContain("clear id-Isomux Worker 1");
+    expect(second.calls.filter((c) => c.includes("id-Isomux Worker 1"))).toEqual(["message id-Isomux Worker 1"]);
     expect(ready.assignee).toBe("Isomux Worker 1");
     // Someone else took the task while it is open: Worker 1 does not wait for it.
     const taken = task({ title: "[go | with Isomux Ad-hoc Worker] parts", assignee: "Isomux Ad-hoc Worker" });
@@ -594,7 +597,7 @@ describe("second task for a worker that only waits", () => {
     const part = task({ title: "[go | ready] part" });
     const b = stubOffice([holds(1, "after 12-31"), part], [w(1), w(2)]);
     expect((await dispatch(b.office, 2, NOW, null, () => ({ name: "Isomux Worker 1", part: true }))).assigned.map((x) => [x.taskId, x.part])).toEqual([[part.id, true]]);
-    expect(b.calls).toEqual([`claim ${part.id} Isomux Worker 1`]);
+    expect(b.calls).toEqual([`claim ${part.id} Isomux Worker 1`, "message id-Isomux Worker 1"]);
   });
 
   test("one dispatch gives a worker one second task", async () => {
